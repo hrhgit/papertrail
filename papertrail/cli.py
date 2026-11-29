@@ -160,7 +160,7 @@ def parser():
                 "--all", action="store_true", help="Keep every session in the logs."
             )
             p.add_argument("--no-cache", action="store_true", help="Parse logs without the local cache.")
-            p.add_argument("--quick-only", action="store_true", help="Publish the first pass and stop.")
+            p.add_argument("--quick-only", action="store_true", help="Search for project paths and publish an incomplete graph.")
             p.add_argument(
                 "--portable",
                 type=Path,
@@ -403,6 +403,7 @@ def main(argv=None):
                 for phase, seconds, diagnostics in ingest(
                     store, roots, None if args.all else requested, portable=args.portable,
                     cache=not args.no_cache, quick_only=args.quick_only, progress=progress,
+                    parallel_scan=True, parallel_codex=True,
                 ):
                     pass_seconds[phase] = seconds
                     if phase == "quick" and not args.quick_only:

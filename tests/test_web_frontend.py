@@ -35,6 +35,15 @@ vm.runInContext(process.argv[3], ctx);
     return json.loads(result.stdout)
 
 
+def test_find_step_displays_the_log_check_count():
+    assert run_page("""
+const counts = [0, 3, 12];
+console.log(JSON.stringify(counts.map((checked) => buildSteps({
+  stage: "find", log_search: { checked, total: 12 },
+})[0].detail)));
+""") == ["0 of 12 checked", "3 of 12 checked", "12 of 12 checked"]
+
+
 def test_inferred_line_label_and_basis():
     rows = [
         {"kind": "inferred", "agent": "codex", "basis": "command"},

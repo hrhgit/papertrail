@@ -15,6 +15,7 @@ from ..cache import stamp
 from ..logfile import ZstdUnavailable, compressed, compressed_read, log_stem, open_log, zstd_available
 from ..model import Edit, Hint, Prompt, Session
 from .claude import READ_CHUNK, git_content, other_agent, read_only
+from .codex_append import AppendTarget, read_appendable
 from .codex_patch import (
     absolute,
     command_string,
@@ -26,7 +27,8 @@ from .codex_patch import (
     wrapper_command,
     wrapper_patch,
 )
-from .paths import cached_parse, observe_paths
+from .codex_parallel import CodexGroup, read_group, read_groups
+from .paths import cached_parse
 from .shell_write import ECHO_WRITE, shell_edits, shell_status
 
 
@@ -152,6 +154,11 @@ class Rollout:
         self.outputs = {}
         self.native_turns = set()
         self.prompt_info = {}
+
+    def __getstate__(self):
+        # The checkpoint keeps parser state. Callbacks and the count alias
+        # are attached to the current source when it resumes.
+        return {name: value for name, value in vars(self).items() if name not in ("source", "count")}
 
     def prompt(self, text, ts, turn_id, native=False):
         text = human(text)
@@ -814,17 +821,21 @@ class CodexSource:
         self.tick = None
         self.broken = set()
         self.check = None
+        self.append = None
 
     def raw_lines(self, path):
+        packed = compressed(path)
+        yield from self._tracked_lines(path, packed, self._decoded_lines(path, packed))
+
+    def _tracked_lines(self, path, packed, lines):
         if self.check:
             self.check()
         # Rollouts are append-only. Use the same byte boundary in the metadata
         # pass, the parsing pass and the independent receipt audit. A compressed
         # rollout is finished, so it is read to the end, and progress counts the
         # compressed bytes the decoder has consumed.
-        packed = compressed(path)
         unreported = reported = 0
-        with closing(self._decoded_lines(path, packed)) as lines:
+        with closing(lines):
             for stream, line in lines:
                 if self.check or self.tick:
                     unreported += len(line)
@@ -858,7 +869,10 @@ class CodexSource:
             self.broken.add(path)
 
     def records(self, path):
-        for line in self.raw_lines(path):
+        yield from self._records(self.raw_lines(path))
+
+    def _records(self, lines):
+        for line in lines:
             try:
                 r = json.loads(line)
                 if not isinstance(r.get("payload"), dict):
@@ -937,10 +951,9 @@ class CodexSource:
     def cache_entry(self, cache, paths, headers):
         return cache.entry("codex", paths, stamps=tuple(headers[path].stamp for path in paths))
 
-    def parse_group(self, sid, paths):
-        child_path = None
-        run = None
-        for seq, r in enumerate(self.merged(paths)):
+    def _consume_group(self, sid, paths, records, run=None, child_path=None, next_seq=0):
+        for seq, r in enumerate(records, next_seq):
+            next_seq = seq + 1
             try:
                 p, kind = r["payload"], r["type"]
                 ts = datetime.fromisoformat(r["timestamp"]).astimezone(UTC).isoformat()
@@ -980,6 +993,13 @@ class CodexSource:
                 RuntimeError,
             ):
                 self.failures["malformed_record"] += 1
+        return run, child_path, next_seq
+
+    def parse_group(self, sid, paths):
+        if self.append is not None:
+            run, child_path = read_appendable(self, sid, paths[0], *self.append)
+        else:
+            run, child_path, _ = self._consume_group(sid, paths, self.merged(paths))
         if run and any(path in self.broken for path in paths):
             self.skipped["partial_rollout"] += 1
             run = None
@@ -987,7 +1007,56 @@ class CodexSource:
             run.finish()
         return run, child_path
 
-    def sessions(self, root, progress=None, *, headers=None, cache=None, check=None):
+    def _parsed_groups(self, headers, cache, progress, check, parallel):
+        groups = self.groups(headers)
+        ready, missing = {}, {}
+
+        def remember(group, key, result):
+            parsed, observed = result
+            failures, broken = parsed[-2:]
+            if key and not broken and not failures["compressed_rollout_without_zstd"]:
+                if all(stamp(path) == headers[path].stamp for path in group.sizes):
+                    cache.put(key, (parsed, observed))
+            return parsed
+
+        def finished(paths):
+            if progress:
+                for path in paths:
+                    progress(path)
+
+        for sid, paths in groups.items():
+            if check:
+                check()
+            key = self.cache_entry(cache, paths, headers) if cache else None
+            cached = cached_parse(cache, key)
+            if cached is None:
+                append = None
+                if key and len(paths) == 1 and not compressed(paths[0]) and not headers[paths[0]].broken:
+                    append = AppendTarget(cache, headers[paths[0]].stamp)
+                group = CodexGroup(sid, {p: self.log_sizes[p] for p in paths}, self.broken.intersection(paths), bool(key), append)
+                if parallel:
+                    missing[sid] = group, key
+                    continue
+                cached = remember(group, key, read_group(group, progress, check))
+            finished(paths)
+            if parallel:
+                ready[sid] = cached
+            else:
+                yield sid, paths, cached
+
+        if parallel:
+            # Start larger groups first, then merge the results in inventory order.
+            tasks = sorted((group for group, _ in missing.values()),
+                           key=lambda group: sum(group.sizes.values()), reverse=True)
+            with closing(read_groups(tasks, progress, check)) as results:
+                for group, result in results:
+                    _, key = missing.pop(group.sid)
+                    ready[group.sid] = remember(group, key, result)
+                    finished(group.sizes)
+            for sid, paths in groups.items():
+                yield sid, paths, ready.pop(sid)
+
+    def sessions(self, root, progress=None, *, headers=None, cache=None, check=None, parallel=False):
         batch, child_paths, launches = {}, {}, defaultdict(list)
         possible_replicas = {}
         if headers is None:
@@ -1013,26 +1082,10 @@ class CodexSource:
             self.failures.update(header.failures)
             if header.broken:
                 self.broken.add(path)
-        for sid, paths in self.groups(headers).items():
+        for sid, paths, cached in self._parsed_groups(headers, cache, progress, check, parallel):
             if check:
                 check()
             self.counts["replica_files"] += len(paths) - 1
-            key = self.cache_entry(cache, paths, headers) if cache else None
-            cached = cached_parse(cache, key)
-            if cached is None:
-                unit = CodexSource()
-                unit.log_sizes = self.log_sizes
-                unit.broken.update(self.broken.intersection(paths))
-                unit.tick, unit.check = progress, check
-                with observe_paths(key) as observed:
-                    run, child_path = unit.parse_group(sid, paths)
-                cached = (
-                    run.s if run else None, run.launches if run else (), child_path,
-                    unit.counts, unit.skipped, unit.failures, unit.broken,
-                )
-                if key and not unit.broken and not unit.failures["compressed_rollout_without_zstd"]:
-                    if all(stamp(path) == headers[path].stamp for path in paths):
-                        cache.put(key, (cached, observed))
             session, unit_launches, child_path, counts, skipped, failures, broken = cached
             self.counts.update(counts)
             self.skipped.update(skipped)
@@ -1043,9 +1096,6 @@ class CodexSource:
                 child_paths[sid] = child_path
                 for field, value, prompt in unit_launches:
                     launches[sid, field, value].append(prompt)
-            if progress:
-                for path in paths:
-                    progress(path)
         # A parsed session covers the compressed copy when its exact plain
         # sibling was present and unchanged throughout the read.
         for path, sibling in possible_replicas.items():

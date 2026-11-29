@@ -48,9 +48,21 @@ def select(sessions, project):
                 if earlier.moved_from:
                     pending.append((earlier.moved_from, earlier.ts))
     paths = {p for sid in selected for e in by_id[sid].edits for p in (e.path, e.moved_from) if p}
+    paths_by_name = defaultdict(list)
+    for path in paths:
+        paths_by_name[Path(path).name].append(path)
+
+    def names_selected_path(hint):
+        # hint_names requires the filename to appear before checking the full path.
+        command = hint.command
+        for name, candidates in paths_by_name.items():
+            if name in command and any(hint_names(hint, path) for path in candidates):
+                return True
+        return False
+
     hinted = {
         s.id for s in sessions if s.id not in selected
-        and any(hint_names(h, path) for h in s.hints for path in paths)
+        and any(names_selected_path(hint) for hint in s.hints)
     }
     def with_parents(keys):
         keep = set(keys)

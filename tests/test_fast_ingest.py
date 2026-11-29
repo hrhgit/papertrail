@@ -11,7 +11,7 @@ from papertrail.cli import main
 from papertrail.graph import build, select
 from papertrail.ingest import ingest, prefilter
 from papertrail.queries import Queries
-from papertrail.sources import ClaudeCodeSource, CodexSource, ReadProgress, load_sources
+from papertrail.sources import ClaudeCodeSource, CodexSource, ReadProgress, SourcePlan, load_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures"
@@ -125,7 +125,77 @@ def write_header(path, sid, cwd, parent=None):
     return path
 
 
-def test_prefilter_closes_over_claude_parent_and_siblings(tmp_path):
+@pytest.mark.parametrize("cache_enabled", [False, True])
+def test_parallel_codex_preserves_results_and_uses_valid_cache(tmp_path, monkeypatch, cache_enabled):
+    from papertrail.cache import ParseCache
+    from papertrail.sources import codex_parallel
+
+    demo = tmp_path / "demo"
+    shutil.copytree(DEMO, demo)
+    project = demo / "project"
+    logs = demo / "logs/codex"
+    original = sorted(logs.rglob("*.jsonl"))[0]
+    shutil.copyfile(original, original.with_name("rollout-replica.jsonl"))
+    write_header(logs / "rollout-extra.jsonl", "extra", project)
+    write_header(logs / "rollout-another.jsonl", "another", project)
+    roots = {"codex": logs}
+    expected = SourcePlan(roots, None).load()
+    cache = ParseCache(enabled=cache_enabled, project=project)
+
+    class Reading(ReadProgress):
+        def __init__(self):
+            super().__init__()
+            self.completed = []
+
+        def read(self, name, path, nbytes=None):
+            super().read(name, path, nbytes)
+            if nbytes is None:
+                self.completed.append(path)
+
+    progress = Reading()
+    assert SourcePlan(roots, cache, parallel_codex=True).load(progress) == expected
+    assert sorted(progress.completed) == sorted(logs.rglob("*.jsonl"))
+
+    if cache_enabled:
+        def unexpected_pool(*args, **kwargs):
+            pytest.fail("Valid cached Codex sessions started parsing workers")
+
+        monkeypatch.setattr(codex_parallel, "ProcessPoolExecutor", unexpected_pool)
+        assert SourcePlan(roots, cache, parallel_codex=True).load() == expected
+
+
+def test_parallel_codex_cancels_active_reads_after_progress(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from papertrail.sources import codex_parallel
+
+    class Cancelled(Exception):
+        pass
+
+    groups = [codex_parallel.CodexGroup(str(i), {tmp_path / f"log-{i}": 10}, set(), False) for i in range(2)]
+    state, stopped = {}, []
+
+    def executor(**options):
+        state["stop"], state["updates"], _ = options["initargs"]
+        return ThreadPoolExecutor(max_workers=options["max_workers"])
+
+    def read(group):
+        state["updates"].put((next(iter(group.sizes)), 5))
+        stopped.append(state["stop"].wait(5))
+
+    def progress(path, nbytes):
+        assert nbytes == 5
+        raise Cancelled
+
+    monkeypatch.setattr(codex_parallel, "ProcessPoolExecutor", executor)
+    monkeypatch.setattr(codex_parallel, "_read_worker", read)
+    with pytest.raises(Cancelled):
+        list(codex_parallel.read_groups(groups, progress=progress))
+    assert stopped == [True, True]
+
+
+@pytest.mark.parametrize("opening_only", [False, True])
+def test_prefilter_closes_over_claude_parent_and_siblings(tmp_path, opening_only):
     logs = tmp_path / "logs"
     child = logs / "unrelated" / "parent.with.dot" / "subagents" / "agent-child.jsonl"
     child.parent.mkdir(parents=True)
@@ -136,10 +206,11 @@ def test_prefilter_closes_over_claude_parent_and_siblings(tmp_path):
     child.write_text(json.dumps({"cwd": str(project)}))
     for file in (parent, sibling, unrelated):
         file.write_text("{}\n")
-    assert prefilter({"claude-code": logs}, project) == {child, sibling, parent}
+    assert prefilter({"claude-code": logs}, project, opening_only=opening_only) == {child, sibling, parent}
 
 
-def test_prefilter_closes_over_codex_replicas_and_ancestors(tmp_path):
+@pytest.mark.parametrize("opening_only", [False, True])
+def test_prefilter_closes_over_codex_replicas_and_ancestors(tmp_path, opening_only):
     logs = tmp_path / "logs"
     project = tmp_path / "project"
     elsewhere = tmp_path / "elsewhere"
@@ -148,7 +219,36 @@ def test_prefilter_closes_over_codex_replicas_and_ancestors(tmp_path):
     parent = write_header(logs / "rollout-parent.jsonl", "parent", elsewhere, "grandparent")
     grandparent = write_header(logs / "rollout-grandparent.jsonl", "grandparent", elsewhere)
     write_header(logs / "rollout-other.jsonl", "other", elsewhere)
-    assert prefilter({"codex": logs}, project) == {child, replica, parent, grandparent}
+    assert prefilter({"codex": logs}, project, opening_only=opening_only) == {child, replica, parent, grandparent}
+
+
+def test_opening_preview_matches_project_folders_and_relative_workdirs(tmp_path, monkeypatch):
+    from papertrail import ingest as implementation
+
+    project = tmp_path / "project"
+    claude = tmp_path / "claude"
+    codex = tmp_path / "codex"
+    encoded = str(project).replace("/", "-").replace(".", "-")
+    folder_match = claude / encoded / "from-folder.jsonl"
+    folder_match.parent.mkdir(parents=True)
+    folder_match.write_text("{}\n")
+    portable = claude / "portable.jsonl"
+    portable.write_text('{"type":"custom-title"}\n{"type":"user","cwd":"../project"}\n')
+    codex_match = write_header(codex / "rollout-local.jsonl", "local", "../project/subfolder")
+    codex_sibling = write_header(codex / "rollout-sibling.jsonl", "sibling", "../project-other")
+    with codex_sibling.open("a") as stream:
+        stream.write(json.dumps({"msg": f"Working on {project}"}) + "\n")
+    claude_other = claude / "outside.jsonl"
+    claude_other.write_text('{"type":"user","cwd":"../elsewhere"}\n{"type":"user","cwd":"../project"}\n')
+    (claude / "malformed.jsonl").write_text('{"type":[]}\n')
+
+    def fail(*args):
+        pytest.fail("Opening-based preview searched the body of a log")
+
+    monkeypatch.setattr(implementation, "_scan_path", fail)
+    assert prefilter({"claude-code": claude, "codex": codex}, project, opening_only=True) == {
+        folder_match, portable, codex_match,
+    }
 
 
 def views(store):
@@ -273,13 +373,13 @@ def test_full_pass_finds_edit_via_other_symlink(tmp_path):
     records = [
         {"message": {"content": [{
             "type": "tool_use", "name": "Write", "id": "write",
-            "input": {"file_path": "added.txt", "content": "first\n"},
+            "input": {"file_path": str(alias / "added.txt"), "content": "first\n"},
         }]}},
         {"message": {"content": [{"type": "tool_result", "tool_use_id": "write"}]},
-         "toolUseResult": {"type": "create", "filePath": "added.txt", "content": "first\n"}},
+         "toolUseResult": {"type": "create", "filePath": str(alias / "added.txt"), "content": "first\n"}},
     ]
     transcript.write_text("".join(
-        json.dumps({"timestamp": f"2026-01-01T00:00:0{i}Z", "cwd": str(alias), **row}) + "\n"
+        json.dumps({"timestamp": f"2026-01-01T00:00:0{i}Z", "cwd": str(tmp_path), **row}) + "\n"
         for i, row in enumerate(records)
     ))
     roots = {"claude-code": logs}
