@@ -2,6 +2,7 @@
 
 import hashlib
 import heapq
+import json
 from collections import OrderedDict, defaultdict, deque
 from functools import lru_cache
 from pathlib import Path
@@ -25,6 +26,10 @@ coalesce(e.effort, evidence.effort) AS effort, coalesce(s.id, likely.id) AS sess
 coalesce(s.title, likely.title) AS title, coalesce(p.text, instruction.text) AS prompt,
 coalesce(e.tool, evidence.tool) AS tool"""
 RANGE = "MATCH (f:File {id:$path})-[:HAS_RANGE]->(r:Range)-[:FROM]->(owner:Hunk)"
+TRACE_CONTEXT = """coalesce(e.id, evidence.id) AS edit, coalesce(s.log_path, likely.log_path) AS log_path,
+coalesce(s.cwd, likely.cwd) AS cwd, coalesce(s.resume, likely.resume) AS resume,
+coalesce(s.resume_cwd, likely.resume_cwd) AS resume_cwd,
+[] AS previous_files, [] AS next_files, """
 TRACE = (
     RANGE
     + """
@@ -35,10 +40,8 @@ MATCH chain=(owner)-[:REPLACED*0..]->(h:Hunk)
     + """
 RETURN length(chain) AS depth, [n IN nodes(chain) | n.id] AS chain,
 [edge IN relationships(chain) | edge.lines] AS replaced_lines,
-coalesce(e.id, evidence.id) AS edit, coalesce(s.log_path, likely.log_path) AS log_path,
-coalesce(s.cwd, likely.cwd) AS cwd, coalesce(s.resume, likely.resume) AS resume,
-coalesce(s.resume_cwd, likely.resume_cwd) AS resume_cwd,
-[] AS previous_files, [] AS next_files, """
+"""
+    + TRACE_CONTEXT
     + FIELDS
     + " ORDER BY depth, chain"
 )
@@ -119,6 +122,11 @@ def file_fingerprint(path, version):
     return digest.hexdigest(), newlines + bool(last and last != b"\n")
 
 
+def snapshot_changed(saved_digest, saved_lines, digest, lines):
+    # A graph built before the digest was stored can only compare line counts.
+    return digest != saved_digest if saved_digest else lines != saved_lines
+
+
 def _ordered_edit_chains(edits):
     """Follow NEXT to break ties in the database's (timestamp, sequence) order."""
     ranks = {(edit["ts"], edit["seq"]): index for index, edit in enumerate(edits)}
@@ -172,10 +180,12 @@ class Queries:
         # Resolve the portable folder using this connection's own snapshot.
         try:
             rows = self.db.execute(
-                "MATCH (m:PaperTrail) RETURN m.portable AS portable, m.complete AS complete"
+                "MATCH (m:PaperTrail) RETURN m.portable AS portable, m.complete AS complete, "
+                "m.import_issues AS import_issues"
             ).data()
             meta = rows[0] if rows else {}
             self.complete = meta.get("complete") is not False
+            self.import_issues = json.loads(meta.get("import_issues") or "[]")
             relative = meta.get("portable")
             self.root = str((store.parent / relative).resolve()) if relative else None
         except BaseException:
@@ -240,10 +250,7 @@ class Queries:
             digest, lines = file_fingerprint(path, file_version(Path(path).stat()))
         except OSError:
             return True
-        if info.get("sha"):
-            return digest != info["sha"]
-        # A graph built before the digest was stored can only compare line counts.
-        return lines != info["lines"]
+        return snapshot_changed(info.get("sha"), info["lines"], digest, lines)
 
     @staticmethod
     def _bounds(info, start, end):
@@ -298,13 +305,15 @@ CASE WHEN r.end > $end THEN $end ELSE r.end END AS end, """
         path, info = self._file(file)
         self._bounds(info, line, line)
         result = self._result(TRACE, {"path": path, "line": line}, limit)
-        hits = [row for row in result["rows"] if row["edit"] is not None and row["basis"] != "command"]
+        self._add_trace_files(result["rows"])
+        return result | {"path": path, "stale": self._stale(path, info), "cypher": list(self.statements)}
+
+    def _add_trace_files(self, rows):
+        hits = [row for row in rows if row["edit"] is not None and row["basis"] != "command"]
         if hits:
             files = self._trace_files(hits)
-            for row in result["rows"]:
+            for row in rows:
                 row.update(files.get(row["edit"], {}))
-            result["cypher"] = list(self.statements)
-        return result | {"path": path, "stale": self._stale(path, info)}
 
     def _trace_files(self, hits):
         ids = dict.fromkeys(row["edit"] for row in hits)

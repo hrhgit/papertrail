@@ -97,6 +97,10 @@ The reader uses the same read-only query layer as the CLI. It listens on loopbac
 
 The reader loads its page files when the server starts, so restart `papertrail ui` to pick up changes. If a tab is still open after a restart, it offers a **Reload** button the next time it contacts the server.
 
+The reader checks that displayed code matches the file at build time before showing line owners, deletion markers or search hit owners. **Outdated · Rebuild** appears when the file has changed. Each change in a line's history takes one place in the reader, even when several paths through the graph reach it.
+
+**Import warnings** lists unreadable Codex logs and logs skipped for lack of a decompressor. The warning counts are saved with the graph and are refreshed on a full rebuild. They cover the scanned logs, including logs from other folders.
+
 ## What the evidence can establish
 
 Every line gets one of two kinds of owner. A **proven** owner comes from a tool result that shows the change itself. Agents often change files with scripts, such as `python3 - <<EOF`, `sed -i` or a Codex `exec` script, and the logs record that the command ran but not what it wrote. For those lines Paper Trail still names the most likely session and marks the line **inferred**, because a likely owner is more useful than none. The two are kept apart everywhere:

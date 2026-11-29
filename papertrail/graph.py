@@ -1,5 +1,6 @@
 """Build and verify a private generation before publishing the single-file graph."""
 
+import json
 import os
 import pickle
 from collections import defaultdict
@@ -102,7 +103,7 @@ def portable_root(store):
     return (store.parent / relative).resolve() if relative else None
 
 
-def build(store, sessions, stage=None, portable=None, *, complete=True, publish=None):
+def build(store, sessions, stage=None, portable=None, *, complete=True, import_issues=(), publish=None):
     """Write the graph. `stage`, if given, hears ("replay") and ("write", files=N).
 
     `portable` names a folder that holds the project, its logs and the store. Its path
@@ -121,6 +122,8 @@ def build(store, sessions, stage=None, portable=None, *, complete=True, publish=
         ignore.write_text("*\n")
     store = store.resolve()
     meta = {"version": 1, "complete": complete}
+    if import_issues:
+        meta["import_issues"] = json.dumps(import_issues)
     base = str(Path(portable).resolve()) if portable else None
     if base:
         meta["portable"] = os.path.relpath(base, store.parent)

@@ -61,6 +61,73 @@ def fetch(server, endpoint, **params):
         return json.load(response)
 
 
+def test_same_length_change_clears_line_history_and_search_authors(running, history):
+    _, server = running
+    _, path, _, _ = history
+    before = fetch(server, "file", path=path)
+    assert before["tracks"] and before["gaps"]
+
+    path.write_text("new text\nkeep two\n")
+    for window in ({}, {"from": 1, "to": 1}):
+        view = fetch(server, "file", path=path, **window)
+        assert view["lines"][0] == "new text"
+        assert view["stale"] and view["note"]
+        assert view["tracks"] == view["gaps"] == []
+    for endpoint, params in (("trace", {"line": 1}), ("span", {"start": 1, "end": 2})):
+        result = fetch(server, endpoint, path=path, **params)
+        assert result["stale"] and result["rows"] == []
+    (file,) = fetch(server, "search", q="new text")["files"]
+    assert file["stale"] and "session" not in file["hits"][0]
+
+
+def test_large_tracked_file_checks_freshness_without_displaying_text(running, history, monkeypatch):
+    _, server = running
+    _, path, _, _ = history
+    monkeypatch.setattr(web, "MAX_FILE_BYTES", 12)
+    before = fetch(server, "file", path=path)
+    assert before["lines"] is None and not before["stale"]
+
+    path.write_text("new text\nkeep two\n")
+    after = fetch(server, "file", path=path)
+    assert after["lines"] is None and after["stale"]
+    assert after["tracks"] == after["gaps"] == []
+
+
+def test_deletion_lookup_checks_file_changed_while_open(running, history):
+    _, server = running
+    _, path, _, rebuild = history
+    opened = fetch(server, "file", path=path)
+    (gap,) = opened["gaps"]
+    params = {"path": path, "digest": opened["digest"]}
+    assert fetch(server, "gap-trace", after=gap["after"], **params)["rows"] == [gap]
+
+    path.write_text("new text\nkeep two\n")
+    stale = fetch(server, "gap-trace", after=gap["after"], **params)
+    assert stale["stale"] and stale["rows"] == []
+    with pytest.raises(HTTPError) as exc:
+        fetch(server, "deleted", id=gap["id"], **params)
+    assert exc.value.code == 400
+
+    rebuild()
+    result = fetch(server, "gap-trace", after=gap["after"], **params)
+    assert result["reload"] and not result["stale"] and result["rows"] == []
+
+
+def test_rebuilt_history_requires_an_open_file_to_reload(running, history):
+    _, server = running
+    _, path, _, rebuild = history
+    before = fetch(server, "file", path=path)
+    path.write_text("new text\nkeep two\n")
+    rebuild()
+
+    for endpoint, params in (("trace", {"line": 1}), ("span", {"start": 1, "end": 2})):
+        result = fetch(server, endpoint, path=path, digest=before["digest"], **params)
+        assert result["reload"] and not result["stale"] and result["rows"] == []
+    after = fetch(server, "file", path=path)
+    result = fetch(server, "trace", path=path, digest=after["digest"], line=1)
+    assert not result["reload"] and not result["stale"] and result["rows"]
+
+
 def hold_scan(monkeypatch):
     entered, release = threading.Event(), threading.Event()
     original = web.finder
