@@ -1731,7 +1731,6 @@ async function openFile(path, line = null, { keepFocus = true, keepPanel = false
   ensureExpanded(file.path);
   record("File tracks", file.cypher, { path: rel(path) });
   file.tracks.sort((a, b) => a.start - b.start);
-  // A file edited after the build can be shorter than the graph remembers.
   const last = file.lines?.length ?? 0;
   state.gapsAt = new Map();
   for (const g of file.gaps || []) {
@@ -2102,10 +2101,10 @@ function renderFile() {
   const untracked = f.status === "untracked" && !f.note;
   // A file that changed after the build lines up again once the history is
   // rebuilt; that is common while working, so it is a small tag, not a banner.
-  const stale = f.note && f.lines && f.status !== "untracked" && state.workspace?.project;
+  const stale = f.stale && state.workspace?.project;
   const tag = $("stale-tag");
   tag.hidden = !stale;
-  tag.title = stale ? f.note : "";
+  tag.title = stale ? "This file changed since its history was built." : "";
   const note = $("file-note");
   note.hidden = stale || (!f.note && !untracked);
   note.classList.toggle("quiet", untracked);
@@ -2341,8 +2340,16 @@ function gapTextLines(g) {
 
 function loadGapText(file, g) {
   if (g.loading || g.bodyReady || g.bodyError || g.text != null || g.id == null) return g.loading;
-  g.loading = api("deleted", { path: file.path, id: g.id }).then(({ text }) => {
-    g.text = text;
+  g.loading = api("deleted", { path: file.path, id: g.id, digest: file.digest || "" }).then((result) => {
+    if (result.stale || result.reload) {
+      g.bodyWarning = result;
+      g.bodyError = historyWarningText(result.reload);
+      const open = state.file;
+      if (open?.path === file.path && open.digest === file.digest) refreshHistoryFile(open);
+      return;
+    }
+    delete g.bodyWarning;
+    g.text = result.text;
     g.bodyReady = true;
     delete g.bodyLines;
   }).catch((err) => {
@@ -2617,8 +2624,47 @@ function panelError(text) {
   setPanel(h("div", { class: "empty" }, text));
 }
 
-function showUntrackedHistory(path, line) {
-  if (state.file?.path !== path || state.file.status !== "untracked") return false;
+const historyWarningText = (reload) => reload
+  ? "This file changed while it was open."
+  : "This file changed since its history was built.";
+
+function showStaleHistory(reloadPath = null) {
+  state.trace = null;
+  setPanel(h(
+    "div",
+    { class: "empty" },
+    h("p", {}, historyWarningText(reloadPath)),
+    reloadPath
+      ? h("button", { type: "button", onclick: () => openFile(reloadPath, null, { refresh: true }) }, "Reload File")
+      : state.workspace?.project
+        ? h("button", { type: "button", onclick: () => buildHistory() }, "Rebuild History")
+        : null,
+  ));
+}
+
+function refreshHistoryFile(file) {
+  if (file !== state.file || file.stale || nav.pendingFile) return;
+  file.historyRefresh ??= openFile(file.path, null, { refresh: true }).finally(() => {
+    delete file.historyRefresh;
+  });
+  return file.historyRefresh;
+}
+
+function showHistoryWarning(path, result) {
+  if (result.reload) return showStaleHistory(path);
+  showStaleHistory();
+  if (state.file?.path === path) {
+    return refreshHistoryFile(state.file);
+  }
+}
+
+function showUnavailableHistory(path, line) {
+  if (state.file?.path !== path) return false;
+  if (state.file.stale) {
+    showStaleHistory();
+    return true;
+  }
+  if (state.file.status !== "untracked") return false;
   setPanel([
     h("div", { class: "panel-head" }, h("h2", {}, `Line ${line}`), snippet(line)),
     h("div", { class: "empty" }, state.overview ? "No agent edits in this file" : "No history yet"),
@@ -2626,28 +2672,24 @@ function showUntrackedHistory(path, line) {
   return true;
 }
 
+const fileDigest = (path) => state.file?.path === path ? (state.file.digest || "") : "";
+
 async function loadTrace(panel) {
   const { path, line: n, text } = panel;
-  if (showUntrackedHistory(path, n)) return;
+  if (showUnavailableHistory(path, n)) return;
   let result;
   try {
-    result = await api("trace", { path, line: n });
+    result = await api("trace", { path, line: n, digest: fileDigest(path) });
   } catch (err) {
     if (state.panel === panel) panelError(err.message);
     return;
   }
   if (state.panel !== panel) return;
+  if (result.stale || result.reload) return showHistoryWarning(path, result);
   record("Line history", result.cypher, { path: rel(path), line: n });
-  // One stop per change to this line, newest first.
-  const seen = new Set();
-  const stops = result.rows.filter((r) => {
-    const key = r.chain[r.chain.length - 1];
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  const stops = result.rows;
   const first = stops.findIndex((r) => ["agent", "inferred"].includes(r.kind) && r.session);
-  state.trace = { n, path, text: text || "", stops, pick: Math.max(0, first) };
+  state.trace = { n, path, text: text || "", stops, pick: Math.max(0, first), truncated: result.truncated };
   return renderTraceView();
 }
 
@@ -2655,15 +2697,16 @@ async function loadTrace(panel) {
 // shaped its lines, shown the way a single line's changes are.
 async function loadSpan(panel) {
   const { path, span: item } = panel;
-  if (showUntrackedHistory(path, item.line)) return;
+  if (showUnavailableHistory(path, item.line)) return;
   let result;
   try {
-    result = await api("span", { path, start: item.line, end: item.end });
+    result = await api("span", { path, start: item.line, end: item.end, digest: fileDigest(path) });
   } catch (err) {
     if (state.panel === panel) panelError(err.message);
     return;
   }
   if (state.panel !== panel) return;
+  if (result.stale || result.reload) return showHistoryWarning(path, result);
   record("Function history", result.cypher, { path: rel(path), start: result.start, end: result.end });
   const first = result.rows.findIndex((r) => ["agent", "inferred"].includes(r.kind) && r.session);
   state.trace = { n: item.line, path, text: "", stops: result.rows, pick: Math.max(0, first), span: { ...item, end: result.end } };
@@ -2672,21 +2715,20 @@ async function loadSpan(panel) {
 
 async function loadGapTrace(panel) {
   const { path, gap } = panel;
-  let stops = state.file?.path === path && (state.gapsAt.get(gap) || []);
-  let otherFile = null;
-  if (!stops) {
-    try {
-      const file = otherFile = await api("file", { path, deleted: 0 });
-      const last = file.lines?.length ?? 0;
-      stops = (file.gaps || []).filter((g) => Math.min(g.after, last) === gap).reverse();
-    } catch (err) {
-      if (state.panel === panel) panelError(err.message);
-      return;
-    }
+  if (state.file?.path === path && state.file.stale) return showStaleHistory();
+  let result;
+  try {
+    result = await api("gap-trace", { path, after: gap, digest: fileDigest(path) });
+  } catch (err) {
+    if (state.panel === panel) panelError(err.message);
+    return;
   }
   if (state.panel !== panel) return;
+  if (result.stale || result.reload) return showHistoryWarning(path, result);
+  record("Deletion history", result.cypher, { path: rel(path), after: gap });
+  const stops = result.rows.reverse();
   const pick = Math.max(0, stops.findIndex((g) => g.session));
-  state.trace = { gap, n: gap, path, text: "", stops, pick, otherFile };
+  state.trace = { gap, n: gap, path, text: "", stops, pick, gapFile: { path, digest: result.digest } };
   return renderTraceView();
 }
 
@@ -2752,6 +2794,7 @@ function renderTraceView() {
     ),
     titled ? null : picker,
     gap ? h("p", { class: "gap-origin", id: "gap-origin" }) : null,
+    t.truncated ? h("p", { class: "gap-origin" }, `Showing the first ${plural(t.stops.length, "change")}.`) : null,
   );
   const body = h("div", { class: "chat-body", id: "chat-body" });
   setPanel([head, body], true);
@@ -2917,14 +2960,14 @@ let gapConversationToken = 0;
 function showGapConversation(box, deletion, session, target, key) {
   const token = ++gapConversationToken;
   const panel = state.panel;
+  const file = state.trace.gapFile;
   const show = () => {
-    if (token === gapConversationToken && panel === state.panel) {
-      return showConversation(box, session, { ...target, [key]: textSet(deletion.text) });
-    }
+    if (token !== gapConversationToken || panel !== state.panel) return;
+    if (deletion.bodyWarning) return showHistoryWarning(file.path, deletion.bodyWarning);
+    if (deletion.bodyError) return box.replaceChildren(h("div", { class: "empty" }, deletion.bodyError));
+    return showConversation(box, session, { ...target, [key]: textSet(deletion.text) });
   };
-  // A restored deletion panel can be open while another file occupies the editor.
-  const otherFile = state.trace?.otherFile;
-  const loading = deletion.loading || (otherFile && loadGapText(otherFile, deletion));
+  const loading = loadGapText(file, deletion);
   if (!loading) return show();
   stopPinPrompt?.();
   showConversation.token = (showConversation.token || 0) + 1;
@@ -4049,6 +4092,10 @@ function bindEvents() {
     if (state.workspace?.project) buildHistory();
     else pickFolder({ rebuild: true });
   });
+  $("import-rebuild").addEventListener("click", () => {
+    $("import-issues-pop").hidePopover?.();
+    buildHistory();
+  });
   // Raise the legend just above its button in the status bar, kept on screen.
   $("legend").addEventListener("beforetoggle", (e) => {
     if (e.newState !== "open") return;
@@ -4594,7 +4641,10 @@ async function followBuild(status) {
   let phase;
   while (following === buildFollow && status.project === state.workspace.project) {
     const previous = state.workspace;
-    state.workspace = { ...previous, ready: status.ready, complete: status.complete, building: status.running };
+    state.workspace = {
+      ...previous, ready: status.ready, complete: status.complete, building: status.running,
+      import_issues: status.result?.import_issues ?? previous.import_issues,
+    };
     state.building = status.running;
     if (status.phase !== phase) state.buildEta = null;
     state.buildStatus = status;
@@ -4627,13 +4677,21 @@ async function followBuild(status) {
   if (status.phase === "done") {
     state.agentFolders = null;
     rememberFolder(status.project);
-    toast("History complete");
+    toast(state.workspace.import_issues?.length ? "History built with gaps" : "History complete");
     await loadOverview({ preserve: true });
   } else {
     toast(status.error || "The build stopped early.", 6000);
     if (!state.workspace.ready) await showUnbuilt();
     else if (state.overview?.complete !== state.workspace.complete) await loadOverview({ preserve: true });
   }
+}
+
+function importIssueText({ source, code, count }) {
+  const name = SOURCE_NAMES[source] || source;
+  if (code === "compressed_rollout_without_zstd") {
+    return `Skipped ${plural(count, "compressed log")} from ${name}. Install zstd or run Paper Trail with Python 3.14+, then rebuild.`;
+  }
+  return `Could not read ${plural(count, "log")} from ${name}. Check that the files are readable, then rebuild.`;
 }
 
 function renderHistoryStatus(st = state.buildStatus) {
@@ -4644,6 +4702,13 @@ function renderHistoryStatus(st = state.buildStatus) {
   const retry = $("history-incomplete");
   retry.hidden = !(ws?.ready && ws.complete === false && !state.building);
   retry.title = ws?.project ? "Build the remaining history" : "Choose the project folder to finish building";
+  const warning = $("import-warning");
+  warning.hidden = !(ws?.ready && ws.complete && ws.import_issues?.length && !state.building);
+  if (warning.hidden) $("import-issues-pop").hidePopover?.();
+  else {
+    $("import-issues-list").replaceChildren(...ws.import_issues.map((issue) => h("li", {}, importIssueText(issue))));
+    $("import-rebuild").hidden = !ws.project;
+  }
   if (!running) return;
   const pct = buildPercent(st);
   const meter = progress.querySelector(".meter");
@@ -4914,7 +4979,7 @@ async function loadOverview({ restore = true, preserve = false } = {}) {
   if (workspace !== state.workspace?.project) return;
   const alreadyOpen = state.overview;
   state.overview = overview;
-  state.workspace = { ...state.workspace, complete: overview.complete };
+  state.workspace = { ...state.workspace, complete: overview.complete, import_issues: overview.import_issues };
   renderHistoryStatus();
   state.tree = tree;
   record("Overview", state.overview.cypher);

@@ -79,6 +79,41 @@ def test_tracks_show_every_session_crossing_a_line(store):
     assert any("-[:REPLACED]->" in c for c in view["cypher"])
 
 
+def test_reader_trace_caps_distinct_changes_after_branches_rejoin(tmp_path, monkeypatch):
+    path = (tmp_path / "branches.txt").resolve()
+    states = ["", "left 0\nright 0\n"]
+    for i in range(8):
+        states.extend([
+            f"changed left {i}\nright {i}\n",
+            f"changed left {i}\nchanged right {i}\n",
+            f"left {i + 1}\nright {i + 1}\n",
+        ])
+    sessions = []
+    for i, (before, after) in enumerate(zip(states, states[1:])):
+        edit = Edit(f"e{i}", 1, f"2025-01-01T00:00:{i:02d}Z", "Edit", str(path), None, "m", before, after)
+        sessions.append(Session(f"s{i}", "fiction", "/synthetic", edits=[edit]))
+    path.write_text(states[-1])
+    store = tmp_path / "graph.rl"
+    build(store, sessions)
+
+    with ReaderQueries(store) as q:
+        def full_lineage():
+            pytest.fail("The line history must not load the whole graph.")
+
+        monkeypatch.setattr(q, "_read_lineage", full_lineage)
+        result = q.trace(path, 1, limit=200)
+        capped = q.trace(path, 1, limit=4)
+    edits = [row["edit"] for row in result["rows"]]
+    assert len(edits) == len(set(edits)) == 25
+    assert (edits[0], edits[-1], result["truncated"]) == ("e24", "e0", False)
+    assert capped["truncated"] and capped["rows"] == result["rows"][:4]
+    with ReaderQueries(store) as q:
+        q.file(path)
+        warm = q.trace(path, 1, limit=200)
+    assert warm["rows"] == result["rows"]
+    assert warm["cypher"].count(web.REPLACED_EDGES.strip()) == 1
+
+
 def test_overview(store):
     with ReaderQueries(store) as q:
         view = q.overview()

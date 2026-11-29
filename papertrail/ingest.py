@@ -122,6 +122,17 @@ def _uncached_bytes(plan):
     return uncached
 
 
+def log_read_issues(diagnostics):
+    # These counts describe log files. Other diagnostics count records, edits,
+    # or expected skips such as a log with a readable replica.
+    return [
+        {"source": source, "code": code, "count": count}
+        for source, report in diagnostics.items()
+        for code, count in report.get("failures", {}).items()
+        if count and code in ("compressed_rollout_without_zstd", "unreadable_rollout")
+    ]
+
+
 def ingest(store, roots, project, *, portable=None, cache=True, quick_only=False,
            progress=None, check=None, publish=None):
     """Yield a pass name, duration and diagnostics after each publication."""
@@ -158,8 +169,9 @@ def ingest(store, roots, project, *, portable=None, cache=True, quick_only=False
         kept = select(sessions, project)
         if progress:
             progress.selected(len(sessions), sum(1 for session in kept if session.edits))
+        complete = phase == "full"
         build(store, kept, stage=progress.stage if progress else None, portable=portable,
-              complete=phase == "full", publish=publish)
+              complete=complete, import_issues=log_read_issues(diagnostics) if complete else (), publish=publish)
         if phase == "full":
             parsed.prune()
         yield phase, round(perf_counter() - started, 3), diagnostics

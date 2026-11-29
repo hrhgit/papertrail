@@ -61,6 +61,84 @@ def fetch(server, endpoint, **params):
         return json.load(response)
 
 
+def test_same_length_change_clears_line_history_and_search_authors(running, history):
+    _, server = running
+    _, path, _, _ = history
+    before = fetch(server, "file", path=path)
+    assert before["tracks"] and before["gaps"]
+
+    path.write_text("new text\nkeep two\n")
+    for window in ({}, {"from": 1, "to": 1}):
+        view = fetch(server, "file", path=path, **window)
+        assert view["lines"][0] == "new text"
+        assert view["stale"] and view["note"]
+        assert view["tracks"] == view["gaps"] == []
+    for endpoint, params in (("trace", {"line": 1}), ("span", {"start": 1, "end": 2})):
+        result = fetch(server, endpoint, path=path, **params)
+        assert result["stale"] and result["rows"] == []
+    (file,) = fetch(server, "search", q="new text")["files"]
+    assert file["stale"] and "session" not in file["hits"][0]
+
+
+def test_large_tracked_file_omits_unverified_marks_without_hashing(running, history, monkeypatch):
+    _, server = running
+    _, path, _, _ = history
+    monkeypatch.setattr(web, "MAX_FILE_BYTES", 12)
+
+    def full_fingerprint(*args):
+        pytest.fail("Opening an oversized file must avoid a second pass over its bytes.")
+
+    monkeypatch.setattr(web.Queries, "_stale", staticmethod(full_fingerprint))
+    for source in ("keep one\nkeep two\n", "new text\nkeep two\n"):
+        path.write_text(source)
+        view = fetch(server, "file", path=path)
+        assert view["lines"] is None and "verify against its history" in view["note"]
+        assert view["tracks"] == view["gaps"] == []
+
+    window = fetch(server, "file", path=path, **{"from": 1, "to": 1})
+    assert window["lines"] == ["new text"] and window["stale"]
+    assert window["tracks"] == window["gaps"] == []
+
+
+def test_deletion_lookup_checks_file_changed_while_open(running, history):
+    _, server = running
+    _, path, _, rebuild = history
+    opened = fetch(server, "file", path=path)
+    (gap,) = opened["gaps"]
+    params = {"path": path, "digest": opened["digest"]}
+    trace = fetch(server, "gap-trace", after=gap["after"], **params)
+    assert trace["digest"] == opened["digest"]
+    assert trace["rows"] == [gap | {"text": None}]
+    assert fetch(server, "deleted", id=gap["id"], **params)["text"] == gap["text"]
+
+    path.write_text("new text\nkeep two\n")
+    stale = fetch(server, "gap-trace", after=gap["after"], **params)
+    assert stale["stale"] and stale["rows"] == []
+    deleted = fetch(server, "deleted", id=gap["id"], **params)
+    assert deleted["stale"] and deleted["text"] is None
+
+    rebuild()
+    result = fetch(server, "gap-trace", after=gap["after"], **params)
+    assert result["reload"] and not result["stale"] and result["rows"] == []
+    deleted = fetch(server, "deleted", id=gap["id"], **params)
+    assert deleted["reload"] and not deleted["stale"] and deleted["text"] is None
+
+
+def test_rebuilt_history_requires_an_open_file_to_reload(running, history):
+    _, server = running
+    _, path, _, rebuild = history
+    before = fetch(server, "file", path=path)
+    path.write_text("new text\nkeep two\n")
+    rebuild()
+
+    for endpoint, params in (("trace", {"line": 1}), ("span", {"start": 1, "end": 2})):
+        result = fetch(server, endpoint, path=path, digest=before["digest"], **params)
+        assert result["reload"] and not result["stale"] and result["rows"] == []
+    after = fetch(server, "file", path=path)
+    result = fetch(server, "trace", path=path, digest=after["digest"], line=1)
+    assert not result["reload"] and not result["stale"] and result["rows"]
+
+
 def hold_scan(monkeypatch):
     entered, release = threading.Event(), threading.Event()
     original = web.finder
@@ -221,7 +299,8 @@ def test_window_can_read_large_file_without_loading_the_full_text(running, histo
         stream.write(b"\r\n" + b"tail\n" * web.MAX_FILE_BYTES)
         stream.write(b"last")
     full = fetch(server, "file", path=path)
-    assert full["lines"] is None and full["note"] == "File is too large to display."
+    assert full["lines"] is None and full["note"] == "File is too large to display or verify against its history."
+    assert full["tracks"] == full["gaps"] == []
     window = fetch(server, "file", path=path, **{"from": 3, "to": 4})
     assert window["lines"] == ["", "tail"]
     assert window["total_lines"] == web.MAX_FILE_BYTES + 4

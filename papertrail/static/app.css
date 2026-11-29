@@ -905,6 +905,9 @@ button.link { border: 0; background: none; padding: 0; text-decoration: underlin
 .history-status-text, #history-incomplete { display: block; overflow: hidden; text-overflow: ellipsis; }
 .status-line[hidden] { display: none; }
 .status-tip { display: block; overflow: hidden; text-overflow: ellipsis; }
+.import-issues-pop { right: 8px; bottom: 34px; max-width: min(25rem, calc(100vw - 16px)); }
+.import-issues-pop ul { margin: 0 0 10px; padding-left: 18px; line-height: 1.45; }
+.import-issues-pop li + li { margin-top: 6px; }
 
 /* A line's panel is titled by its session picker, set like a heading. */
 .head-row .hpick-row.titled { margin: 0; flex: 0 1 auto; }

@@ -242,6 +242,7 @@ const assert = (condition, message) => { if (!condition) throw Error(message); }
   let lateTrace;
   api = async (route, args) => {
     if (route === "file") return file(args.path);
+    if (route === "gap-trace") return { rows: file(args.path).gaps };
     if (route === "trace" && args.line === 3) return new Promise((resolve) => { lateTrace = resolve; });
     return { rows: stops, ...args };
   };
@@ -275,6 +276,7 @@ const assert = (condition, message) => { if (!condition) throw Error(message); }
     if (tag === "button" && attrs?.class === "writer") pickWriter = attrs.onclick;
     return { replaceChildren() {} };
   };
+  await Promise.resolve();
   renderTraceView();
   pickWriter();
   await openFile("/demo/c.js", null, { keepPanel: true });
@@ -308,10 +310,16 @@ const label = { textContent: "" };
 const meter = { firstChild: { style: {} }, setAttribute() {} };
 const progress = { hidden: true, querySelector: (selector) => selector === ".meter" ? meter : label };
 const retry = { hidden: true };
+const warning = { hidden: true };
+const popover = { hidePopover() {} };
+const details = { rows: [], replaceChildren(...rows) { this.rows = rows; } };
+const rebuild = { hidden: true };
 const tip = { hidden: false, textContent: "Current line" };
 document.getElementById = (id) => ({
   "history-progress": progress, "history-incomplete": retry, "status-tip": tip,
+  "import-warning": warning, "import-issues-pop": popover, "import-issues-list": details, "import-rebuild": rebuild,
 })[id];
+h = (tag, props, text) => text;
 state.workspace = { project: "/demo", ready: true, complete: false };
 const full = { running: true, phase: "full", stage: "read", elapsed: 30, fraction: 0.44, sources: [
   { name: "codex", files: 5, read_files: 2, bytes: 1000000, read_bytes: 440000 },
@@ -323,17 +331,22 @@ state.building = false;
 updateBuild({ phase: "cancelled", running: false });
 const stopped = [progress.hidden, retry.hidden, tip.textContent];
 state.workspace.complete = true;
+state.workspace.import_issues = [{source: "codex", code: "compressed_rollout_without_zstd", count: 3}];
 renderHistoryStatus();
-console.log(JSON.stringify([running, stopped, retry.hidden]));
+console.log(JSON.stringify([running, stopped, retry.hidden, warning.hidden, details.rows, rebuild.hidden]));
 """) == [
         [False, True, "Current line", "Reading older logs… 42% · ~40 s left",
          "Codex — 2 of 5 files · 440 KB of 1 MB", False],
         [True, False, "Current line"],
-        True,
+        True, False, ["Skipped 3 compressed logs from Codex. Install zstd or run Paper Trail with Python 3.14+, then rebuild."], False,
     ]
 
 
-def test_build_poll_switches_to_reader_and_refreshes_it_on_completion():
+@pytest.mark.parametrize("issues, message", [
+    ([], "History complete"),
+    ([{"source": "codex", "code": "unreadable_rollout", "count": 1}], "History built with gaps"),
+])
+def test_build_poll_switches_to_reader_and_refreshes_it_on_completion(issues, message):
     assert run_page("""
 const stages = [];
 const phase = (phase, ready, complete) => ({project:"/demo", phase, ready, complete, running:phase !== "done"});
@@ -344,17 +357,120 @@ loadOverview = async ({preserve}) => {
   stages.push(["overview", state.workspace.complete, preserve]);
   state.overview = { complete: state.workspace.complete };
 };
-const next = [phase("full", true, false), phase("done", true, true)];
+const next = [phase("full", true, false), {...phase("done", true, true), result: {import_issues: input}}];
 api = async () => next.shift();
 updateBuild = (status) => stages.push([status.phase, quickBuildRunning()]);
 renderHistoryStatus = () => {};
 rememberFolder = () => {};
 toast = (message) => stages.push(message);
-followBuild(phase("quick", false, false)).then(() => console.log(JSON.stringify(stages)));
-""") == [
+followBuild(phase("quick", false, false)).then(() => console.log(JSON.stringify([stages, state.workspace.import_issues])));
+""", issues) == [[
         "build screen", ["quick", True], ["overview", False, True], ["full", False],
-        "History complete", ["overview", True, True],
+        message, ["overview", True, True],
+    ], issues]
+
+
+@pytest.mark.parametrize("route", ["trace", "gap-trace"])
+def test_stale_history_response_shows_a_rebuild_message(route):
+    assert run_page("""
+const path = "/demo/example.py";
+state.file = {path, lines: ["line"], status: "current", digest: "open-file"};
+state.panel = input === "trace" ? {path, line: 1} : {path, gap: 1};
+state.gapsAt.set(1, [{after: 1, session: "old"}]);
+const output = [];
+api = async (route, params) => {
+  output.push([route, params.digest]);
+  return {stale: true, rows: []};
+};
+showStaleHistory = () => output.push("rebuild");
+openFile = async (path, _, options) => output.push(["refresh", path, options.refresh]);
+record = () => output.push("record");
+renderTraceView = () => output.push("trace");
+const load = input === "trace" ? loadTrace : loadGapTrace;
+load(state.panel).then(() => console.log(JSON.stringify(output)));
+""", route) == [[route, "open-file"], "rebuild", ["refresh", "/demo/example.py", True]]
+
+
+@pytest.mark.parametrize("flag", ["stale", "reload"])
+def test_outdated_inline_deletions_refresh_the_open_file_once(flag):
+    assert run_page("""
+const file = state.file = {path: "/demo/example.py", digest: "before", lines: ["line"]};
+let release;
+const loading = new Promise((resolve) => { release = resolve; });
+const requests = [];
+const refreshes = [];
+api = async (route, params) => {
+  requests.push([route, params.id, params.digest]);
+  return {[input]: true, text: null};
+};
+openFile = async (path, _, options) => {
+  refreshes.push([path, options.refresh]);
+  await loading;
+};
+const gaps = [{id: "first", after: 1}, {id: "second", after: 1}];
+Promise.all(gaps.map((gap) => loadGapText(file, gap))).then(() => {
+  const warnings = gaps.map((gap) => gap.bodyWarning[input] && !gap.bodyReady);
+  release();
+  console.log(JSON.stringify([requests, refreshes, warnings]));
+});
+""", flag) == [
+        [["deleted", "first", "before"], ["deleted", "second", "before"]],
+        [["/demo/example.py", True]],
+        [True, True],
     ]
+
+
+@pytest.mark.parametrize("stale_first", [False, True])
+def test_deletion_panel_fetches_only_selected_text_and_refreshes_for_stale_results(stale_first):
+    assert run_page("""
+const file = {path: "/demo/example.py", digest: "before"};
+state.file = {...file};
+const earlier = {id: "first", after: 1};
+const chosen = {id: "second", after: 1};
+state.panel = {view: "trace", path: file.path, gap: 1};
+state.trace = {gapFile: file, stops: [earlier, chosen]};
+const box = {replaceChildren() {}};
+let release;
+const slow = new Promise(resolve => { release = resolve; });
+const requests = [];
+const shown = [];
+const refreshes = [];
+h = () => ({});
+api = async (route, params) => {
+  requests.push([route, params.id, params.digest]);
+  return params.id === earlier.id ? slow : {text: "second line"};
+};
+showConversation = (_, session, target) => shown.push([session, [...target.del]]);
+openFile = async (path, _, options) => refreshes.push([path, options.refresh]);
+(async () => {
+  const first = showGapConversation(box, earlier, "older", {}, "del");
+  const initial = requests.slice();
+  await showGapConversation(box, chosen, "chosen", {}, "del");
+  release(input ? {stale: true, text: null} : {text: "first line"});
+  await first;
+  console.log(JSON.stringify([initial, requests, shown, refreshes]));
+})();
+""", stale_first) == [
+        [["deleted", "first", "before"]],
+        [["deleted", "first", "before"], ["deleted", "second", "before"]],
+        [["chosen", ["second line"]]],
+        [["/demo/example.py", True]] if stale_first else [],
+    ]
+
+
+def test_deletion_panel_shows_text_load_errors():
+    assert run_page("""
+const file = {path: "/demo/example.py", digest: "before"};
+state.panel = {view: "trace", path: file.path, gap: 1};
+state.trace = {gapFile: file};
+const messages = [];
+const box = {replaceChildren(message) { messages.push(message); }};
+h = (tag, attrs, text) => text;
+api = async () => { throw new Error("Deletion text could not be loaded"); };
+showConversation = () => messages.push("show conversation");
+showGapConversation(box, {id: "missing", after: 1}, "writer", {}, "del")
+  .then(() => console.log(JSON.stringify(messages)));
+""") == ["Loading the conversation…", "Deletion text could not be loaded"]
 
 
 BUILD_REFRESH_PAGE = """
@@ -411,6 +527,7 @@ api = async (name, params) => {
   if (name === "tree") return {};
   if (name === "file") return reload;
   if (name === "trace") return {rows:[{chain:["edit"], kind:"agent", session:"new"}]};
+  if (name === "gap-trace") return {rows:reload.gaps};
   if (name === "span") return {rows:[{kind:"agent", session:"new"}], end:2};
 };
 h = () => ({});
@@ -421,9 +538,9 @@ renderTraceView = async () => {
 };
 loadOverview({preserve:true}).then(() => {
   const loaded = state.trace?.stops[0]?.session === "new";
-  console.log(JSON.stringify([loaded, calls.filter(n => ["trace","span"].includes(n)), panelBox.scrollTop, chatBox.scrollTop]));
+  console.log(JSON.stringify([loaded, calls.filter(n => ["trace","gap-trace","span"].includes(n)), panelBox.scrollTop, chatBox.scrollTop]));
 });
-""", selection) == [True, {"line": ["trace"], "deletion": [], "outline": ["span"]}[selection], 40, 150]
+""", selection) == [True, {"line": ["trace"], "deletion": ["gap-trace"], "outline": ["span"]}[selection], 40, 150]
 
 
 def test_build_refresh_does_not_swallow_a_delayed_file_click():

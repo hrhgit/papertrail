@@ -116,9 +116,15 @@
     <span class="history-status-text"></span>
   </div>
   <button type="button" class="status-btn history-status" id="history-incomplete" title="Build the remaining history" hidden>History incomplete</button>
+  <button type="button" class="stale-tag" id="import-warning" popovertarget="import-issues-pop" hidden>Import warnings</button>
   <button type="button" id="legend-button" class="status-btn" popovertarget="legend">Legend</button>
   <button type="button" id="cypher-toggle" class="status-btn" aria-pressed="false" title="The Cypher behind this view">Cypher</button>
 </footer>
+
+<div id="import-issues-pop" class="legend-pop import-issues-pop" popover aria-label="Import warnings">
+  <ul id="import-issues-list"></ul>
+  <button type="button" id="import-rebuild">Rebuild History</button>
+</div>
 
 <div class="server-notice" id="server-notice" hidden>
   <span id="server-notice-text" role="status"></span>

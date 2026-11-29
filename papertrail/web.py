@@ -8,6 +8,7 @@ trigger them. The same goes for showing the system folder dialog.
 """
 
 import codecs
+import hashlib
 import io
 import json
 import os
@@ -29,6 +30,7 @@ from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files as package_files
+from itertools import islice
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -37,12 +39,15 @@ import relate
 from .graph import portable_root
 from .ingest import ingest
 from .logfile import open_log
-from .queries import FIELDS, INFERENCE_OWNER, OWNER, Queries, file_version
+from .queries import (
+    FIELDS, INFERENCE_OWNER, OWNER, RANGE, REPLACED_EDGES, TRACE_CONTEXT, Queries, file_version, snapshot_changed,
+)
 from .sources import DEFAULT_LOGS, SOURCES, ReadProgress
 from .transcript import conversation, conversation_version, written_diff
 
 STATIC = package_files("papertrail") / "static"
 MAX_FILE_BYTES = 2_000_000
+FILE_TOO_LARGE = "File is too large to display."
 MAX_TREE = 20_000
 MAX_DIRS = 1_000
 LOOPBACK = {"127.0.0.1", "localhost", "[::1]"}
@@ -108,6 +113,8 @@ RETURN s.id AS id, parent.id AS parent, count(*) AS links"""
 # above the spot. `wrote` lists who wrote the deleted lines and how many each.
 GAPS = ("""
 MATCH (f:File {id:$path})-[:HAS_GAP]->(g:Gap)-[:FROM]->(h:Hunk)
+WHERE ($after IS NULL OR g.after = $after)
+  AND ($start IS NULL OR g.after >= $start - 1) AND ($end IS NULL OR g.after <= $end)
 """ + OWNER + """
 OPTIONAL MATCH (h)-[r:REPLACED]->(old:Hunk)
 OPTIONAL MATCH (old)<-[:HAS_HUNK]-(written:Edit)<-[:HAS_EDIT]-(writer:Session)
@@ -116,6 +123,7 @@ WITH g, h, e, s, p, likely, evidence, instruction, collect(CASE WHEN old IS NULL
 RETURN g.id AS id, g.after AS after, h.id AS hunk, h.removed AS removed,
 h.removed_text AS text, coalesce(e.id, evidence.id) AS edit, wrote,
 """ + FIELDS + " ORDER BY after, ts, id")
+GAPS_WITHOUT_TEXT = GAPS.replace("h.removed_text AS text", "NULL AS text")
 
 DELETED_TEXT = """
 MATCH (:File {id:$path})-[:HAS_GAP]->(g:Gap {id:$id})-[:FROM]->(h:Hunk)
@@ -170,6 +178,21 @@ OPTIONAL MATCH (e)-[:TOUCHED]->(f:File)
 RETURN CASE WHEN f.status IN ['missing', 'unreadable'] THEN f.status ELSE 'unknown' END AS kind,
 sum(lines) AS lines ORDER BY lines DESC, kind"""
 
+LINE_OWNER = RANGE + """
+WHERE r.start <= $line AND r.end >= $line
+RETURN owner.id AS hunk"""
+
+LINE_PREDECESSORS = """
+UNWIND $hunks AS hunk
+MATCH (h:Hunk {id:hunk})-[:REPLACED]->(old:Hunk)
+RETURN hunk, old.id AS old"""
+
+LINE_CHANGES = ("""
+UNWIND $changes AS change
+MATCH (h:Hunk {id:change.hunk})
+""" + OWNER + """
+RETURN h.id AS hunk, change.depth AS depth, """ + TRACE_CONTEXT + FIELDS + " ORDER BY change.rank")
+
 # Every change on the lineage of a span of lines: one row per range and hunk.
 SPAN = ("""
 MATCH (f:File {id:$path})-[:HAS_RANGE]->(r:Range)-[:FROM]->(owner:Hunk)
@@ -189,7 +212,7 @@ UNWIND $paths AS path
 MATCH (f:File {id:path})-[:HAS_RANGE]->(r:Range)-[:FROM]->(h:Hunk)
 OPTIONAL MATCH (h)<-[:HAS_HUNK]-(:Edit)<-[:HAS_EDIT]-(s:Session)
 """ + INFERENCE_OWNER + """
-RETURN f.path AS path, f.lines AS lines, r.start AS start, r.end AS end,
+RETURN f.path AS path, f.lines AS lines, f.sha AS sha, r.start AS start, r.end AS end,
 h.kind AS kind, coalesce(s.id, likely.id) AS session""")
 
 # `{text}` is the property as stored, or lowered when the search ignores case.
@@ -268,7 +291,7 @@ def search_files(paths, query, case, deadline, word=False, check=None):
     for path in paths:
         if total >= SEARCH_HITS or expired():
             return found, True
-        lines, _ = read_lines(path, expired)
+        lines, _, digest = read_lines(path, expired)
         if expired():
             return found, True
         if not lines:
@@ -288,7 +311,7 @@ def search_files(paths, query, case, deadline, word=False, check=None):
         if hits:
             shown = [hit for hit in hits if hit]
             total += len(shown)
-            found.append({"path": str(path), "lines": len(lines), "count": len(hits), "hits": shown})
+            found.append({"path": str(path), "lines": len(lines), "sha": digest, "count": len(hits), "hits": shown})
     if word:
         found.sort(key=lambda file: not any("def" in hit for hit in file["hits"]))
     return found, False
@@ -299,10 +322,9 @@ def search_result(query, case, word, files, truncated, ranges, prompts, removed,
         if check:
             check()
         rows = ranges.get(file["path"], [])
-        # After an edit outside the build, the graph's line numbers no longer fit.
-        lines = file.pop("lines")
+        lines, digest = file.pop("lines"), file.pop("sha")
         file["tracked"] = bool(rows)
-        file["stale"] = bool(rows) and rows[0]["lines"] != lines
+        file["stale"] = bool(rows) and snapshot_changed(rows[0]["sha"], rows[0]["lines"], digest, lines)
         if not rows or file["stale"]:
             continue
         rows.sort(key=lambda row: row["start"])
@@ -349,27 +371,27 @@ def search_result(query, case, word, files, truncated, ranges, prompts, removed,
 
 
 def read_lines(path, expired=None):
-    """The file's lines for display, or None and the reason it can't be shown."""
+    """The file's display lines, a possible read error, and a digest of the same bytes."""
     try:
         with Path(path).open("rb") as stream:
             if os.fstat(stream.fileno()).st_size > MAX_FILE_BYTES:
-                return None, "File is too large to display."
+                return None, FILE_TOO_LARGE, None
             data = bytearray()
             while True:
                 if expired and expired():
-                    return None, None
+                    return None, None, None
                 chunk = stream.read(65536)
                 if not chunk:
                     break
                 data.extend(chunk)
                 if len(data) > MAX_FILE_BYTES:
-                    return None, "File is too large to display."
+                    return None, FILE_TOO_LARGE, None
         text = data.decode("utf-8")
     except FileNotFoundError:
-        return None, "No longer on disk"
+        return None, "No longer on disk", None
     except (OSError, UnicodeError):
-        return None, "Not UTF-8 text"
-    return display_lines(text), None
+        return None, "Not UTF-8 text", None
+    return display_lines(text), None, hashlib.sha256(data).hexdigest()
 
 
 def display_lines(text):
@@ -382,12 +404,14 @@ def display_lines(text):
 def read_window(path, start, end):
     """Count lines in blocks while keeping only the requested UTF-8 text."""
     decoder = codecs.getincrementaldecoder("utf-8")()
+    digest = hashlib.sha256()
     picked, number, last = bytearray(), 1, b""
     oversized = False
     try:
         with Path(path).open("rb") as stream:
             while chunk := stream.read(65536):
                 decoder.decode(chunk)
+                digest.update(chunk)
                 last = chunk[-1:]
                 pieces = chunk.split(b"\n")
                 lo = max(0, start - number)
@@ -402,13 +426,13 @@ def read_window(path, start, end):
                 number += len(pieces) - 1
         decoder.decode(b"", final=True)
     except FileNotFoundError:
-        return None, None, "No longer on disk"
+        return None, None, "No longer on disk", None
     except (OSError, UnicodeError):
-        return None, None, "Not UTF-8 text"
+        return None, None, "Not UTF-8 text", None
     total = number - int(last in (b"", b"\n"))
     if oversized:
-        return None, total, "File is too large to display."
-    return display_lines(picked.decode("utf-8")), total, None
+        return None, total, FILE_TOO_LARGE, digest.hexdigest()
+    return display_lines(picked.decode("utf-8")), total, None, digest.hexdigest()
 
 
 def plain_file_history(file, root):
@@ -427,31 +451,60 @@ def plain_file_history(file, root):
 
 
 def file_view(view, window):
-    lines = total = note = None
+    lines = total = note = digest = None
+    path = view["path"]
     status, snapshot = view["status"], view["line_count"]
     if status in ("missing", "unreadable"):
         note = f"{status.capitalize()} when the history was built"
     elif window is None:
-        lines, note = read_lines(view["path"])
+        lines, note, digest = read_lines(path)
         total = len(lines) if lines is not None else None
     else:
         start, end = window
-        lines, total, note = read_window(view["path"], start, end)
-    if total is not None and status != "untracked" and total != snapshot and note is None:
-        note = f"Changed since the build: {snapshot} → {total} lines"
+        lines, total, note, digest = read_window(path, start, end)
+    unverified = digest is None and note == FILE_TOO_LARGE
+    stale = False
+    if unverified and status != "untracked":
+        note = "File is too large to display or verify against its history."
+    elif status != "untracked":
+        if digest is None:
+            stale = Queries._stale(path, {"status": status, "lines": snapshot, "sha": view["sha"]})
+        else:
+            stale = snapshot_changed(view["sha"], snapshot, digest, total)
+    if stale and note is None:
+        note = "This file changed since its history was built."
     result = {
-        "path": view["path"],
+        "path": path,
         "status": status,
-        "line_count": total if status == "untracked" else snapshot,
+        "line_count": total if stale or status == "untracked" else snapshot,
         "lines": lines,
+        "digest": digest,
         "note": note,
-        "tracks": view["tracks"],
-        "gaps": view["gaps"],
+        "stale": stale,
+        "tracks": [] if stale or unverified else view["tracks"],
+        "gaps": [] if stale or unverified else view["gaps"],
         "cypher": view["cypher"],
     }
     if window is not None:
         result["total_lines"] = total
     return result
+
+
+def line_ancestors(owner, read_edges):
+    """Visit each change once, nearest first, with ties in path order."""
+    frontier, depth = [owner], 0
+    seen = {owner}
+    while frontier:
+        for hunk in frontier:
+            yield hunk, depth
+        edges = read_edges(frontier)
+        following = []
+        for hunk in frontier:
+            for earlier in sorted(edges.get(hunk, ())):
+                if earlier not in seen:
+                    seen.add(earlier)
+                    following.append(earlier)
+        frontier, depth = following, depth + 1
 
 
 def remember(cache, key, value):
@@ -497,8 +550,8 @@ class ReaderQueries(Queries):
             for parent, links in parents.get(row["id"], ((None, 1),))
         ]
 
-    def completeness(self):
-        return self.complete
+    def history_status(self):
+        return {"complete": self.complete, "import_issues": self.import_issues}
 
     def overview(self):
         if hasattr(self, "_overview"):
@@ -534,7 +587,7 @@ class ReaderQueries(Queries):
         crossings = self._crossings(None, limit=200)
         self._overview = {
             "stats": stats,
-            "complete": self.complete,
+            **self.history_status(),
             "files": files,
             "sessions": sessions,
             "crossings": crossings["rows"],
@@ -578,11 +631,57 @@ class ReaderQueries(Queries):
     def _written(self, items):
         fill_written_diffs(items, self.conversation_hunks)
 
-    def span(self, file, start, end):
+    def _line_predecessors(self, hunks):
+        # Reuse the file tracks' graph cache when it is already available.
+        if hasattr(self, "_lineage"):
+            return self._lineage[0]
+        edges = {}
+        for row in self._run(LINE_PREDECESSORS, hunks=hunks):
+            edges.setdefault(row["hunk"], []).append(row["old"])
+        return edges
+
+    def _file_staleness(self, path, info, digest):
+        stale = self._stale(path, info)
+        reload = bool(digest and info["sha"] and digest != info["sha"] and not stale)
+        return stale, reload
+
+    def trace(self, file, line, limit=None, *, digest=None):
+        self._begin()
+        path, info = self._file(file)
+        if line < 1 or (limit is not None and limit < 1):
+            raise ValueError("Use positive line numbers and limits.")
+        stale, reload = self._file_staleness(path, info, digest)
+        rows, truncated = [], False
+        if not (stale or reload):
+            self._bounds(info, line, line)
+            owners = self._run(LINE_OWNER, path=path, line=line)
+            if owners:
+                if hasattr(self, "_lineage"):
+                    self.statements.append(REPLACED_EDGES.strip())
+                ancestors = line_ancestors(owners[0]["hunk"], self._line_predecessors)
+                changes = list(islice(ancestors, None if limit is None else limit + 1))
+                truncated = limit is not None and len(changes) > limit
+                rows = self._run(LINE_CHANGES, changes=[
+                    {"hunk": hunk, "depth": depth, "rank": rank}
+                    for rank, (hunk, depth) in enumerate(changes[:limit])
+                ])
+                self._add_trace_files(rows)
+        return {
+            "path": path, "rows": rows, "stale": stale, "reload": reload,
+            "truncated": truncated, "cypher": list(self.statements),
+        }
+
+    def span(self, file, start, end, *, digest=None):
         """The history of a span of lines, such as one function: one stop per
         instruction that shaped it, newest first, with the lines each still owns."""
         self._begin()
         path, info = self._file(file)
+        stale, reload = self._file_staleness(path, info, digest)
+        if stale or reload:
+            return {
+                "path": path, "start": start, "end": end, "rows": [],
+                "stale": stale, "reload": reload, "cypher": list(self.statements),
+            }
         end = min(end, info["lines"] or 0)
         self._bounds(info, start, end)
         stops, seen = {}, set()
@@ -612,7 +711,7 @@ class ReaderQueries(Queries):
         rows = sorted(stops.values(), key=lambda stop: stop["ts"] or "", reverse=True)
         for stop in rows:
             stop["edits"] = len(stop["edits"])
-        return {"path": path, "start": start, "end": end, "rows": rows, "cypher": list(self.statements)}
+        return {"path": path, "start": start, "end": end, "rows": rows, "stale": False, "cypher": list(self.statements)}
 
     def search_paths(self):
         if hasattr(self, "_search_paths"):
@@ -657,28 +756,42 @@ class ReaderQueries(Queries):
             raise
         start, end = window or (None, None)
         tracks = self._tracks(path, start, end)
-        gaps_query = GAPS if deleted else GAPS.replace("h.removed_text AS text", "NULL AS text")
-        if window:
-            gaps_query = gaps_query.replace("OPTIONAL MATCH", """
-WHERE g.after >= $start - 1 AND ($end IS NULL OR g.after <= $end)
-OPTIONAL MATCH""", 1)
-        gaps = self._run(gaps_query, path=path, start=start, end=end)
+        gaps_query = GAPS if deleted else GAPS_WITHOUT_TEXT
+        gaps = self._run(gaps_query, path=path, start=start, end=end, after=None)
         return {
             "path": path,
             "status": info["status"],
             "line_count": info["lines"],
+            "sha": info["sha"],
             "tracks": tracks,
             "gaps": gaps,
             "cypher": list(self.statements),
         }
 
-    def deleted(self, file, gap_id):
+    def gap_trace(self, file, after, *, digest=None):
         self._begin()
-        path = str(Path(file).expanduser().resolve())
-        rows = self._run(DELETED_TEXT, path=path, id=gap_id)
-        if not rows:
-            raise ValueError("Deletion missing for this file.")
-        return {"path": path, "id": gap_id, "text": rows[0]["text"], "cypher": list(self.statements)}
+        path, info = self._file(file)
+        stale, reload = self._file_staleness(path, info, digest)
+        rows = [] if stale or reload else self._run(GAPS_WITHOUT_TEXT, path=path, start=None, end=None, after=after)
+        return {
+            "path": path, "digest": info["sha"], "rows": rows,
+            "stale": stale, "reload": reload, "cypher": list(self.statements),
+        }
+
+    def deleted(self, file, gap_id, *, digest=None):
+        self._begin()
+        path, info = self._file(file)
+        stale, reload = self._file_staleness(path, info, digest)
+        text = None
+        if not (stale or reload):
+            rows = self._run(DELETED_TEXT, path=path, id=gap_id)
+            if not rows:
+                raise ValueError("Deletion missing for this file.")
+            text = rows[0]["text"]
+        return {
+            "path": path, "id": gap_id, "text": text,
+            "stale": stale, "reload": reload, "cypher": list(self.statements),
+        }
 
 
 class BuildCancelled(Exception):
@@ -960,11 +1073,12 @@ class Reader:
     def workspace(self):
         with self.lock:
             ready = self._ready()
+            history = self.call("history_status") if ready else {"complete": False, "import_issues": []}
             return {
                 "project": str(self.project) if self.project else None,
                 "store": str(self.store) if self.store else None,
                 "ready": ready,
-                "complete": self.call("completeness") if ready else False,
+                **history,
                 "building": self.building,
                 "home": str(Path.home()),
             }
@@ -1038,7 +1152,7 @@ class Reader:
             shipped = self.db_worker.submit(portable_root, self.store).result()
             if shipped and (shipped / "logs").is_dir():
                 roots = {"claude-code": shipped / "logs/claude", "codex": shipped / "logs/codex"}
-        complete = self._ready() and self.call("completeness")
+        complete = self._ready() and self.call("history_status")["complete"]
         self.job = BuildJob(requested, self.store, roots, portable=portable, complete=complete)
         return self.job
 
@@ -1402,7 +1516,12 @@ def handler(reader):
                         need(params, "path"), file_window(params), deleted=params.get("deleted") != "0",
                     )
                 elif name == "deleted":
-                    result = reader.call("deleted", need(params, "path"), need(params, "id"))
+                    result = reader.call("deleted", need(params, "path"), need(params, "id"), digest=params.get("digest"))
+                elif name == "gap-trace":
+                    after = need(params, "after")
+                    if not after.isdecimal():
+                        raise ValueError("Use a nonnegative line number.")
+                    result = reader.call("gap_trace", need(params, "path"), int(after), digest=params.get("digest"))
                 elif name == "tree":
                     result = reader.tree()
                 elif name == "browse":
@@ -1422,12 +1541,12 @@ def handler(reader):
                     line = need(params, "line")
                     if not line.isdecimal():
                         raise ValueError("Use a positive line number.")
-                    result = reader.call("trace", need(params, "path"), int(line), 200)
+                    result = reader.call("trace", need(params, "path"), int(line), 200, digest=params.get("digest"))
                 elif name == "span":
                     start, end = need(params, "start"), need(params, "end")
                     if not (start.isdecimal() and end.isdecimal()):
                         raise ValueError("Use positive line numbers.")
-                    result = reader.call("span", need(params, "path"), int(start), int(end))
+                    result = reader.call("span", need(params, "path"), int(start), int(end), digest=params.get("digest"))
                 elif name == "session":
                     result = reader.call("session", need(params, "id"), 2000)
                 elif name == "conversation":
