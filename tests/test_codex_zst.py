@@ -123,6 +123,46 @@ def test_reader_retains_skipped_logs_until_a_successful_rebuild(tmp_path, monkey
         assert reader.overview()["import_issues"] == []
 
 
+def test_reader_warns_only_when_missing_decoder_leaves_a_log_unread(tmp_path, monkeypatch):
+    root, project = tmp_path / "logs", tmp_path / "project"
+    plain = layout(root, False)
+    plain.with_suffix(".jsonl.zst").write_bytes(b"compressed replica")
+    plain.with_name("rollout-unpaired.jsonl.zst").write_bytes(b"unpaired compressed log")
+    plain.with_name("rollout-empty.jsonl").write_bytes(b"")
+    plain.with_name("rollout-empty.jsonl.zst").write_bytes(b"compressed log with unusable sibling")
+    project.mkdir()
+
+    monkeypatch.setattr(logfile, "_stdlib", lambda: None)
+    monkeypatch.setattr(logfile, "_package", lambda: None)
+    monkeypatch.setattr(logfile.shutil, "which", lambda name: None)
+    with closing(Reader(project=project)) as reader:
+        result = reader.build(project, {"codex": root})
+    assert result["sessions_read"] == 1
+    assert result["import_issues"] == [
+        {"source": "codex", "code": "compressed_rollout_without_zstd", "count": 2},
+    ]
+
+
+def test_changed_plain_sibling_does_not_cover_an_unread_compressed_log(tmp_path, monkeypatch):
+    plain = layout(tmp_path, False)
+    plain.with_name("rollout-other-copy.jsonl").write_bytes(plain.read_bytes())
+    plain.with_suffix(".jsonl.zst").write_bytes(b"compressed replica")
+    monkeypatch.setattr(logfile, "_stdlib", lambda: None)
+    monkeypatch.setattr(logfile, "_package", lambda: None)
+    monkeypatch.setattr(logfile.shutil, "which", lambda name: None)
+
+    parse = CodexSource.parse_group
+
+    def replace_sibling(source, sid, paths):
+        plain.write_bytes(b"")
+        return parse(source, sid, paths)
+
+    monkeypatch.setattr(CodexSource, "parse_group", replace_sibling)
+    sessions, source = parsed(tmp_path)
+    assert len(sessions) == 1
+    assert source.failures["compressed_rollout_without_zstd"] == 1
+
+
 def test_corrupt_compressed_rollout_is_unreadable(tmp_path):
     folder = tmp_path / "bad" / "2025"
     folder.mkdir(parents=True)

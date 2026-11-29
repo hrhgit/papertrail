@@ -39,12 +39,15 @@ import relate
 from .graph import portable_root
 from .ingest import ingest
 from .logfile import open_log
-from .queries import FIELDS, INFERENCE_OWNER, OWNER, RANGE, TRACE_CONTEXT, Queries, file_version, snapshot_changed
+from .queries import (
+    FIELDS, INFERENCE_OWNER, OWNER, RANGE, REPLACED_EDGES, TRACE_CONTEXT, Queries, file_version, snapshot_changed,
+)
 from .sources import DEFAULT_LOGS, SOURCES, ReadProgress
 from .transcript import conversation, conversation_version, written_diff
 
 STATIC = package_files("papertrail") / "static"
 MAX_FILE_BYTES = 2_000_000
+FILE_TOO_LARGE = "File is too large to display."
 MAX_TREE = 20_000
 MAX_DIRS = 1_000
 LOOPBACK = {"127.0.0.1", "localhost", "[::1]"}
@@ -120,6 +123,7 @@ WITH g, h, e, s, p, likely, evidence, instruction, collect(CASE WHEN old IS NULL
 RETURN g.id AS id, g.after AS after, h.id AS hunk, h.removed AS removed,
 h.removed_text AS text, coalesce(e.id, evidence.id) AS edit, wrote,
 """ + FIELDS + " ORDER BY after, ts, id")
+GAPS_WITHOUT_TEXT = GAPS.replace("h.removed_text AS text", "NULL AS text")
 
 DELETED_TEXT = """
 MATCH (:File {id:$path})-[:HAS_GAP]->(g:Gap {id:$id})-[:FROM]->(h:Hunk)
@@ -371,7 +375,7 @@ def read_lines(path, expired=None):
     try:
         with Path(path).open("rb") as stream:
             if os.fstat(stream.fileno()).st_size > MAX_FILE_BYTES:
-                return None, "File is too large to display.", None
+                return None, FILE_TOO_LARGE, None
             data = bytearray()
             while True:
                 if expired and expired():
@@ -381,7 +385,7 @@ def read_lines(path, expired=None):
                     break
                 data.extend(chunk)
                 if len(data) > MAX_FILE_BYTES:
-                    return None, "File is too large to display.", None
+                    return None, FILE_TOO_LARGE, None
         text = data.decode("utf-8")
     except FileNotFoundError:
         return None, "No longer on disk", None
@@ -427,7 +431,7 @@ def read_window(path, start, end):
         return None, None, "Not UTF-8 text", None
     total = number - int(last in (b"", b"\n"))
     if oversized:
-        return None, total, "File is too large to display.", digest.hexdigest()
+        return None, total, FILE_TOO_LARGE, digest.hexdigest()
     return display_lines(picked.decode("utf-8")), total, None, digest.hexdigest()
 
 
@@ -458,8 +462,11 @@ def file_view(view, window):
     else:
         start, end = window
         lines, total, note, digest = read_window(path, start, end)
+    unverified = digest is None and note == FILE_TOO_LARGE
     stale = False
-    if status != "untracked":
+    if unverified and status != "untracked":
+        note = "File is too large to display or verify against its history."
+    elif status != "untracked":
         if digest is None:
             stale = Queries._stale(path, {"status": status, "lines": snapshot, "sha": view["sha"]})
         else:
@@ -474,8 +481,8 @@ def file_view(view, window):
         "digest": digest,
         "note": note,
         "stale": stale,
-        "tracks": [] if stale else view["tracks"],
-        "gaps": [] if stale else view["gaps"],
+        "tracks": [] if stale or unverified else view["tracks"],
+        "gaps": [] if stale or unverified else view["gaps"],
         "cypher": view["cypher"],
     }
     if window is not None:
@@ -649,6 +656,8 @@ class ReaderQueries(Queries):
             self._bounds(info, line, line)
             owners = self._run(LINE_OWNER, path=path, line=line)
             if owners:
+                if hasattr(self, "_lineage"):
+                    self.statements.append(REPLACED_EDGES.strip())
                 ancestors = line_ancestors(owners[0]["hunk"], self._line_predecessors)
                 changes = list(islice(ancestors, None if limit is None else limit + 1))
                 truncated = limit is not None and len(changes) > limit
@@ -747,7 +756,7 @@ class ReaderQueries(Queries):
             raise
         start, end = window or (None, None)
         tracks = self._tracks(path, start, end)
-        gaps_query = GAPS if deleted else GAPS.replace("h.removed_text AS text", "NULL AS text")
+        gaps_query = GAPS if deleted else GAPS_WITHOUT_TEXT
         gaps = self._run(gaps_query, path=path, start=start, end=end, after=None)
         return {
             "path": path,
@@ -763,21 +772,26 @@ class ReaderQueries(Queries):
         self._begin()
         path, info = self._file(file)
         stale, reload = self._file_staleness(path, info, digest)
-        rows = [] if stale or reload else self._run(GAPS, path=path, start=None, end=None, after=after)
-        return {"path": path, "rows": rows, "stale": stale, "reload": reload, "cypher": list(self.statements)}
+        rows = [] if stale or reload else self._run(GAPS_WITHOUT_TEXT, path=path, start=None, end=None, after=after)
+        return {
+            "path": path, "digest": info["sha"], "rows": rows,
+            "stale": stale, "reload": reload, "cypher": list(self.statements),
+        }
 
     def deleted(self, file, gap_id, *, digest=None):
         self._begin()
         path, info = self._file(file)
         stale, reload = self._file_staleness(path, info, digest)
-        if stale:
-            raise ValueError("This file changed since its history was built. Rebuild history to see deletions.")
-        if reload:
-            raise ValueError("This file changed while it was open. Reload the file to see deletions.")
-        rows = self._run(DELETED_TEXT, path=path, id=gap_id)
-        if not rows:
-            raise ValueError("Deletion missing for this file.")
-        return {"path": path, "id": gap_id, "text": rows[0]["text"], "cypher": list(self.statements)}
+        text = None
+        if not (stale or reload):
+            rows = self._run(DELETED_TEXT, path=path, id=gap_id)
+            if not rows:
+                raise ValueError("Deletion missing for this file.")
+            text = rows[0]["text"]
+        return {
+            "path": path, "id": gap_id, "text": text,
+            "stale": stale, "reload": reload, "cypher": list(self.statements),
+        }
 
 
 class BuildCancelled(Exception):

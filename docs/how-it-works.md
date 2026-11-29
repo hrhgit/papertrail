@@ -97,9 +97,9 @@ The reader uses the same read-only query layer as the CLI. It listens on loopbac
 
 The reader loads its page files when the server starts, so restart `papertrail ui` to pick up changes. If a tab is still open after a restart, it offers a **Reload** button the next time it contacts the server.
 
-The reader checks that displayed code matches the file at build time before showing line owners, deletion markers or search hit owners. **Outdated · Rebuild** appears when the file has changed. Each change in a line's history takes one place in the reader, even when several paths through the graph reach it.
+The reader checks that displayed code matches the file at build time before showing line owners, deletion markers or search hit owners. **Outdated · Rebuild** appears when the file has changed. Opening an oversized file shows a size notice and leaves its history markers hidden. Each change in a line's history takes one place in the reader, even when several paths through the graph reach it.
 
-**Import warnings** lists unreadable Codex logs and logs skipped for lack of a decompressor. The warning counts are saved with the graph and are refreshed on a full rebuild. They cover the scanned logs, including logs from other folders.
+**Import warnings** lists unreadable Codex logs and logs skipped for lack of a decompressor. A compressed log skipped for lack of a decoder counts as a copy when the same-named plain log was read successfully. The warning counts are saved with the graph and are refreshed on a full rebuild. They cover the scanned logs, including logs from other folders.
 
 ## What the evidence can establish
 

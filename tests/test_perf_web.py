@@ -80,17 +80,24 @@ def test_same_length_change_clears_line_history_and_search_authors(running, hist
     assert file["stale"] and "session" not in file["hits"][0]
 
 
-def test_large_tracked_file_checks_freshness_without_displaying_text(running, history, monkeypatch):
+def test_large_tracked_file_omits_unverified_marks_without_hashing(running, history, monkeypatch):
     _, server = running
     _, path, _, _ = history
     monkeypatch.setattr(web, "MAX_FILE_BYTES", 12)
-    before = fetch(server, "file", path=path)
-    assert before["lines"] is None and not before["stale"]
 
-    path.write_text("new text\nkeep two\n")
-    after = fetch(server, "file", path=path)
-    assert after["lines"] is None and after["stale"]
-    assert after["tracks"] == after["gaps"] == []
+    def full_fingerprint(*args):
+        pytest.fail("Opening an oversized file must avoid a second pass over its bytes.")
+
+    monkeypatch.setattr(web.Queries, "_stale", staticmethod(full_fingerprint))
+    for source in ("keep one\nkeep two\n", "new text\nkeep two\n"):
+        path.write_text(source)
+        view = fetch(server, "file", path=path)
+        assert view["lines"] is None and "verify against its history" in view["note"]
+        assert view["tracks"] == view["gaps"] == []
+
+    window = fetch(server, "file", path=path, **{"from": 1, "to": 1})
+    assert window["lines"] == ["new text"] and window["stale"]
+    assert window["tracks"] == window["gaps"] == []
 
 
 def test_deletion_lookup_checks_file_changed_while_open(running, history):
@@ -99,18 +106,22 @@ def test_deletion_lookup_checks_file_changed_while_open(running, history):
     opened = fetch(server, "file", path=path)
     (gap,) = opened["gaps"]
     params = {"path": path, "digest": opened["digest"]}
-    assert fetch(server, "gap-trace", after=gap["after"], **params)["rows"] == [gap]
+    trace = fetch(server, "gap-trace", after=gap["after"], **params)
+    assert trace["digest"] == opened["digest"]
+    assert trace["rows"] == [gap | {"text": None}]
+    assert fetch(server, "deleted", id=gap["id"], **params)["text"] == gap["text"]
 
     path.write_text("new text\nkeep two\n")
     stale = fetch(server, "gap-trace", after=gap["after"], **params)
     assert stale["stale"] and stale["rows"] == []
-    with pytest.raises(HTTPError) as exc:
-        fetch(server, "deleted", id=gap["id"], **params)
-    assert exc.value.code == 400
+    deleted = fetch(server, "deleted", id=gap["id"], **params)
+    assert deleted["stale"] and deleted["text"] is None
 
     rebuild()
     result = fetch(server, "gap-trace", after=gap["after"], **params)
     assert result["reload"] and not result["stale"] and result["rows"] == []
+    deleted = fetch(server, "deleted", id=gap["id"], **params)
+    assert deleted["reload"] and not deleted["stale"] and deleted["text"] is None
 
 
 def test_rebuilt_history_requires_an_open_file_to_reload(running, history):
@@ -288,7 +299,8 @@ def test_window_can_read_large_file_without_loading_the_full_text(running, histo
         stream.write(b"\r\n" + b"tail\n" * web.MAX_FILE_BYTES)
         stream.write(b"last")
     full = fetch(server, "file", path=path)
-    assert full["lines"] is None and full["note"] == "File is too large to display."
+    assert full["lines"] is None and full["note"] == "File is too large to display or verify against its history."
+    assert full["tracks"] == full["gaps"] == []
     window = fetch(server, "file", path=path, **{"from": 3, "to": 4})
     assert window["lines"] == ["", "tail"]
     assert window["total_lines"] == web.MAX_FILE_BYTES + 4

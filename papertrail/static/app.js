@@ -2340,8 +2340,16 @@ function gapTextLines(g) {
 
 function loadGapText(file, g) {
   if (g.loading || g.bodyReady || g.bodyError || g.text != null || g.id == null) return g.loading;
-  g.loading = api("deleted", { path: file.path, id: g.id, digest: file.digest || "" }).then(({ text }) => {
-    g.text = text;
+  g.loading = api("deleted", { path: file.path, id: g.id, digest: file.digest || "" }).then((result) => {
+    if (result.stale || result.reload) {
+      g.bodyWarning = result;
+      g.bodyError = historyWarningText(result.reload);
+      const open = state.file;
+      if (open?.path === file.path && open.digest === file.digest) refreshHistoryFile(open);
+      return;
+    }
+    delete g.bodyWarning;
+    g.text = result.text;
     g.bodyReady = true;
     delete g.bodyLines;
   }).catch((err) => {
@@ -2616,11 +2624,16 @@ function panelError(text) {
   setPanel(h("div", { class: "empty" }, text));
 }
 
+const historyWarningText = (reload) => reload
+  ? "This file changed while it was open."
+  : "This file changed since its history was built.";
+
 function showStaleHistory(reloadPath = null) {
+  state.trace = null;
   setPanel(h(
     "div",
     { class: "empty" },
-    h("p", {}, reloadPath ? "This file changed while it was open." : "This file changed since its history was built."),
+    h("p", {}, historyWarningText(reloadPath)),
     reloadPath
       ? h("button", { type: "button", onclick: () => openFile(reloadPath, null, { refresh: true }) }, "Reload File")
       : state.workspace?.project
@@ -2629,11 +2642,19 @@ function showStaleHistory(reloadPath = null) {
   ));
 }
 
+function refreshHistoryFile(file) {
+  if (file !== state.file || file.stale || nav.pendingFile) return;
+  file.historyRefresh ??= openFile(file.path, null, { refresh: true }).finally(() => {
+    delete file.historyRefresh;
+  });
+  return file.historyRefresh;
+}
+
 function showHistoryWarning(path, result) {
   if (result.reload) return showStaleHistory(path);
   showStaleHistory();
-  if (state.file?.path === path && !state.file.stale && !nav.pendingFile) {
-    return openFile(path, null, { refresh: true });
+  if (state.file?.path === path) {
+    return refreshHistoryFile(state.file);
   }
 }
 
@@ -2707,7 +2728,7 @@ async function loadGapTrace(panel) {
   record("Deletion history", result.cypher, { path: rel(path), after: gap });
   const stops = result.rows.reverse();
   const pick = Math.max(0, stops.findIndex((g) => g.session));
-  state.trace = { gap, n: gap, path, text: "", stops, pick };
+  state.trace = { gap, n: gap, path, text: "", stops, pick, gapFile: { path, digest: result.digest } };
   return renderTraceView();
 }
 
@@ -2911,6 +2932,7 @@ function showStop(i, writer = null) {
   rememberPanel({ stop: { index: i, kind: r.kind, session: r.session, edit: r.edit }, writer: null });
   const body = $("chat-body");
   const gap = t.gap != null;
+  if (gap) gapConversationToken++;
   const restored = gap && gapOrigin(r, writer);
   if (restored) return restored;
   if (r.kind !== "agent" || !r.session) {
@@ -2933,8 +2955,24 @@ function showStop(i, writer = null) {
   return showConversation(body, r.session, { edit: r.edit, stop: r, line: t.n, text: t.text });
 }
 
+let gapConversationToken = 0;
+
 function showGapConversation(box, deletion, session, target, key) {
-  return showConversation(box, session, { ...target, [key]: textSet(deletion.text) });
+  const token = ++gapConversationToken;
+  const panel = state.panel;
+  const file = state.trace.gapFile;
+  const show = () => {
+    if (token !== gapConversationToken || panel !== state.panel) return;
+    if (deletion.bodyWarning) return showHistoryWarning(file.path, deletion.bodyWarning);
+    if (deletion.bodyError) return box.replaceChildren(h("div", { class: "empty" }, deletion.bodyError));
+    return showConversation(box, session, { ...target, [key]: textSet(deletion.text) });
+  };
+  const loading = loadGapText(file, deletion);
+  if (!loading) return show();
+  stopPinPrompt?.();
+  showConversation.token = (showConversation.token || 0) + 1;
+  box.replaceChildren(h("div", { class: "empty" }, "Loading the conversation…"));
+  return loading.then(show);
 }
 
 const textSet = (text) => new Set((text || "").split("\n").map((s) => s.trim()).filter(Boolean));

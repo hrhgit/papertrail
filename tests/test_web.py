@@ -107,6 +107,11 @@ def test_reader_trace_caps_distinct_changes_after_branches_rejoin(tmp_path, monk
     assert len(edits) == len(set(edits)) == 25
     assert (edits[0], edits[-1], result["truncated"]) == ("e24", "e0", False)
     assert capped["truncated"] and capped["rows"] == result["rows"][:4]
+    with ReaderQueries(store) as q:
+        q.file(path)
+        warm = q.trace(path, 1, limit=200)
+    assert warm["rows"] == result["rows"]
+    assert warm["cypher"].count(web.REPLACED_EDGES.strip()) == 1
 
 
 def test_overview(store):

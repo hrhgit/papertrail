@@ -989,6 +989,7 @@ class CodexSource:
 
     def sessions(self, root, progress=None, *, headers=None, cache=None, check=None):
         batch, child_paths, launches = {}, {}, defaultdict(list)
+        possible_replicas = {}
         if headers is None:
             headers = self.headers(self.log_files(root), cache, check)
         self.log_sizes = {}
@@ -999,13 +1000,19 @@ class CodexSource:
                 continue
             self.log_sizes[path] = header.stamp[1]
             self.counts["log_files"] += 1
+            if header.sid is None:
+                if progress:
+                    progress(path)
+                if header.failures.get("compressed_rollout_without_zstd"):
+                    sibling = path.with_suffix("")
+                    plain = headers.get(sibling)
+                    if plain and plain.sid is not None:
+                        possible_replicas[path] = sibling
+                        continue
+                self.skipped["missing_session_meta"] += 1
             self.failures.update(header.failures)
             if header.broken:
                 self.broken.add(path)
-            if header.sid is None:
-                self.skipped["missing_session_meta"] += 1
-                if progress:
-                    progress(path)
         for sid, paths in self.groups(headers).items():
             if check:
                 check()
@@ -1039,6 +1046,16 @@ class CodexSource:
             if progress:
                 for path in paths:
                     progress(path)
+        # A parsed session covers the compressed copy when its exact plain
+        # sibling was present and unchanged throughout the read.
+        for path, sibling in possible_replicas.items():
+            plain = headers[sibling]
+            if plain.sid in batch and sibling not in self.broken and stamp(sibling) == plain.stamp:
+                self.counts["replica_files"] += 1
+                self.skipped["compressed_replica_without_zstd"] += 1
+            else:
+                self.failures.update(headers[path].failures)
+                self.skipped["missing_session_meta"] += 1
         path_counts = Counter((s.parent, child_paths.get(s.id)) for s in batch.values() if s.parent)
         for s in batch.values():
             node, seen, prompt = s, set(), None

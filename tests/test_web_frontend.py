@@ -391,6 +391,88 @@ load(state.panel).then(() => console.log(JSON.stringify(output)));
 """, route) == [[route, "open-file"], "rebuild", ["refresh", "/demo/example.py", True]]
 
 
+@pytest.mark.parametrize("flag", ["stale", "reload"])
+def test_outdated_inline_deletions_refresh_the_open_file_once(flag):
+    assert run_page("""
+const file = state.file = {path: "/demo/example.py", digest: "before", lines: ["line"]};
+let release;
+const loading = new Promise((resolve) => { release = resolve; });
+const requests = [];
+const refreshes = [];
+api = async (route, params) => {
+  requests.push([route, params.id, params.digest]);
+  return {[input]: true, text: null};
+};
+openFile = async (path, _, options) => {
+  refreshes.push([path, options.refresh]);
+  await loading;
+};
+const gaps = [{id: "first", after: 1}, {id: "second", after: 1}];
+Promise.all(gaps.map((gap) => loadGapText(file, gap))).then(() => {
+  const warnings = gaps.map((gap) => gap.bodyWarning[input] && !gap.bodyReady);
+  release();
+  console.log(JSON.stringify([requests, refreshes, warnings]));
+});
+""", flag) == [
+        [["deleted", "first", "before"], ["deleted", "second", "before"]],
+        [["/demo/example.py", True]],
+        [True, True],
+    ]
+
+
+@pytest.mark.parametrize("stale_first", [False, True])
+def test_deletion_panel_fetches_only_selected_text_and_refreshes_for_stale_results(stale_first):
+    assert run_page("""
+const file = {path: "/demo/example.py", digest: "before"};
+state.file = {...file};
+const earlier = {id: "first", after: 1};
+const chosen = {id: "second", after: 1};
+state.panel = {view: "trace", path: file.path, gap: 1};
+state.trace = {gapFile: file, stops: [earlier, chosen]};
+const box = {replaceChildren() {}};
+let release;
+const slow = new Promise(resolve => { release = resolve; });
+const requests = [];
+const shown = [];
+const refreshes = [];
+h = () => ({});
+api = async (route, params) => {
+  requests.push([route, params.id, params.digest]);
+  return params.id === earlier.id ? slow : {text: "second line"};
+};
+showConversation = (_, session, target) => shown.push([session, [...target.del]]);
+openFile = async (path, _, options) => refreshes.push([path, options.refresh]);
+(async () => {
+  const first = showGapConversation(box, earlier, "older", {}, "del");
+  const initial = requests.slice();
+  await showGapConversation(box, chosen, "chosen", {}, "del");
+  release(input ? {stale: true, text: null} : {text: "first line"});
+  await first;
+  console.log(JSON.stringify([initial, requests, shown, refreshes]));
+})();
+""", stale_first) == [
+        [["deleted", "first", "before"]],
+        [["deleted", "first", "before"], ["deleted", "second", "before"]],
+        [["chosen", ["second line"]]],
+        [["/demo/example.py", True]] if stale_first else [],
+    ]
+
+
+def test_deletion_panel_shows_text_load_errors():
+    assert run_page("""
+const file = {path: "/demo/example.py", digest: "before"};
+state.panel = {view: "trace", path: file.path, gap: 1};
+state.trace = {gapFile: file};
+const messages = [];
+const box = {replaceChildren(message) { messages.push(message); }};
+h = (tag, attrs, text) => text;
+api = async () => { throw new Error("Deletion text could not be loaded"); };
+showConversation = () => messages.push("show conversation");
+showGapConversation(box, {id: "missing", after: 1}, "writer", {}, "del")
+  .then(() => console.log(JSON.stringify(messages)));
+""") == ["Loading the conversation…", "Deletion text could not be loaded"]
+
+
 BUILD_REFRESH_PAGE = """
 const panelBox = {scrollTop: 40};
 const chatBox = {scrollTop: 150};
