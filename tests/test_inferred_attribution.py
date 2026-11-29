@@ -119,6 +119,25 @@ def test_short_name_from_another_directory_is_not_a_hint(tmp_path):
     assert [s.id for s in select([session, other], tmp_path / "project")] == ["writer"]
 
 
+def test_select_checks_hints_against_every_path_with_the_same_name(tmp_path):
+    project = tmp_path / "project"
+    folders = [project / "first", project / "second"]
+    edits = [
+        Edit(folder.name, 0, ts(1), "Write", str(folder / "report.txt"), None, "demo", after="data\n")
+        for folder in folders
+    ]
+    writer = Session("writer", "claude-code", "", edits=edits)
+
+    def session(name, cwd, command):
+        hint = Hint(name, 0, ts(2), "Bash", str(cwd), command, None, "demo", "")
+        return Session(name, "codex", "", hints=[hint])
+
+    sessions = [writer, *(session(folder.name, folder, "python3 tidy.py report.txt") for folder in folders)]
+    sessions.append(session("elsewhere", tmp_path / "other", "python3 tidy.py report.txt"))
+    sessions.append(session("different-name", folders[0], "python3 tidy.py old-report.txt"))
+    assert [record.id for record in select(sessions, project)] == ["writer", "first", "second"]
+
+
 def test_unknown_lines_never_take_a_later_command(tmp_path):
     from papertrail.replay import FileHistory, Hunk, infer, order
 

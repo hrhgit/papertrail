@@ -10,7 +10,7 @@ from papertrail.cli import main
 from papertrail.graph import build
 from papertrail.queries import Queries
 from papertrail.replay import histories
-from papertrail.sources import CodexSource
+from papertrail.sources import CodexSource, load_sources
 from papertrail.sources.codex_patch import parse_patch, shell_patch
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -88,6 +88,121 @@ def rollout(root, sid, records, parent=None):
 
 def patch(*body):
     return "\n".join(("*** Begin Patch", *body, "*** End Patch"))
+
+
+def append_record(ordinal, record):
+    kind, payload = record
+    return (json.dumps({
+        "timestamp": f"2025-06-01T12:00:{ordinal:02}Z",
+        "ordinal": ordinal, "type": kind, "payload": payload,
+    }) + "\n").encode()
+
+
+def test_append_resumes_from_complete_records(tmp_path, monkeypatch):
+    logs = tmp_path / "logs"
+    path = rollout(logs, "growing", [call("write", patch("*** Add File: example", "+sample"))])
+    roots = {"codex": logs}
+    with path.open("ab") as stream:
+        stream.write(b"malformed\n")
+    before, _ = load_sources(roots)
+    assert not before[0].edits
+
+    records = CodexSource._records
+    parsed_lines = []
+
+    def track(self, lines):
+        def captured():
+            for line in lines:
+                if self.append is not None:
+                    parsed_lines.append(line)
+                yield line
+
+        yield from records(self, captured())
+
+    monkeypatch.setattr(CodexSource, "_records", track)
+    receipt = append_record(6, output("write"))
+    partial = receipt[:len(receipt) // 2]
+    with path.open("ab") as stream:
+        stream.write(partial)
+    assert load_sources(roots) == load_sources(roots, cache=False)
+    assert parsed_lines == [partial]
+
+    parsed_lines.clear()
+    with path.open("ab") as stream:
+        stream.write(receipt[len(partial):])
+    sessions, diagnostics = load_sources(roots)
+    assert (sessions, diagnostics) == load_sources(roots, cache=False)
+    assert parsed_lines == [receipt]
+    assert [edit.path for edit in sessions[0].edits] == [str(logs / "example")]
+    assert diagnostics["codex"]["failures"]["malformed_record"] == 1
+
+    parsed_lines.clear()
+    event = append_record(7, completed(
+        "write", type="FileChange", status="completed",
+        changes={"example": {"type": "add", "content": "sample\n"}},
+    ))
+    with path.open("ab") as stream:
+        stream.write(event)
+    assert load_sources(roots) == load_sources(roots, cache=False)
+    assert parsed_lines == [event]
+
+    # Growth with an in-place rewrite must invalidate the earlier state.
+    parsed_lines.clear()
+    rewritten = path.read_bytes().replace(b"Revise the example.", b"Update the example.") + b"{}\n"
+    path.write_bytes(rewritten)
+    sessions, diagnostics = load_sources(roots)
+    assert (sessions, diagnostics) == load_sources(roots, cache=False)
+    assert parsed_lines == rewritten.splitlines(keepends=True)
+    assert sessions[0].prompts[0].text == "Update the example."
+
+
+def test_append_reparses_when_a_resolved_path_changes(tmp_path):
+    original, replacement = tmp_path / "original", tmp_path / "replacement"
+    original.mkdir()
+    replacement.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(original, target_is_directory=True)
+    logs = tmp_path / "logs"
+    path = rollout(logs, "aliased", [
+        ("turn_context", {"turn_id": "first", "cwd": str(alias)}),
+        call("write", patch("*** Add File: example", "+sample")),
+        output("write"),
+    ])
+    roots = {"codex": logs}
+    sessions, _ = load_sources(roots)
+    assert [edit.path for edit in sessions[0].edits] == [str(original / "example")]
+
+    alias.unlink()
+    alias.symlink_to(replacement, target_is_directory=True)
+    with path.open("ab") as stream:
+        stream.write(append_record(7, ("event_msg", {"type": "turn_complete"})))
+    sessions, diagnostics = load_sources(roots)
+    assert (sessions, diagnostics) == load_sources(roots, cache=False)
+    assert [edit.path for edit in sessions[0].edits] == [str(replacement / "example")]
+
+
+def test_append_restarts_if_log_changes_while_resuming(tmp_path, monkeypatch):
+    from papertrail.sources import codex_append
+
+    logs = tmp_path / "logs"
+    path = rollout(logs, "racing", [call("write", patch("*** Add File: example", "+sample"))])
+    roots = {"codex": logs}
+    load_sources(roots)
+    with path.open("ab") as stream:
+        stream.write(append_record(5, output("write")))
+    rewritten = path.read_bytes().replace(b"Revise the example.", b"Update the example.")
+    verify = codex_append._verify_prefix
+
+    def rewrite_after_verifying(*args):
+        verified = verify(*args)
+        assert verified is not None
+        path.write_bytes(rewritten)
+        return verified
+
+    monkeypatch.setattr(codex_append, "_verify_prefix", rewrite_after_verifying)
+    sessions, diagnostics = load_sources(roots)
+    assert (sessions, diagnostics) == load_sources(roots, cache=False)
+    assert sessions[0].prompts[0].text == "Update the example."
 
 
 def test_mixed_demo(tmp_path, capsys):

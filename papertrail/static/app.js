@@ -4766,11 +4766,18 @@ function buildSteps(st) {
   const found = sources.filter((s) => !s.pending && !s.missing);
   const total = found.reduce((n, s) => n + s.files, 0);
   const size = found.reduce((n, s) => n + s.bytes, 0);
+  let findDetail = "~/.claude/projects · ~/.codex/sessions";
+  if (at > 0) {
+    findDetail = `${plural(total, "log file")}, ${bytes(size)}`;
+  } else if (st.log_search) {
+    const { checked, total } = st.log_search;
+    findDetail = `${checked.toLocaleString()} of ${total.toLocaleString()} checked`;
+  }
   const steps = [
     {
       label: "Find agent logs",
       state: phase(0),
-      detail: at > 0 ? `${plural(total, "log file")}, ${bytes(size)}` : "~/.claude/projects · ~/.codex/sessions",
+      detail: findDetail,
     },
   ];
   let active = false;

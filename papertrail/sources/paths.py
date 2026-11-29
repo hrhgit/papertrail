@@ -52,7 +52,7 @@ def paths_unchanged(observed):
     for (operation, path), expected in observed.items():
         if operation == "resolve":
             try:
-                result = resolved(path)
+                result = str(path.resolve())
             except (OSError, RuntimeError):
                 result = None
         else:

@@ -408,6 +408,8 @@ def test_background_build_reports_progress(tmp_path, monkeypatch):
     status = reader.start_build(project, roots=roots)
     assert arrived.wait(10)
     assert status["running"] and status["phase"] == "quick" and status["error"] is None
+    search = reader.build_status()["log_search"]
+    assert search["checked"] == search["total"] > 0
     ws = reader.workspace()
     assert ws["building"] and not ws["ready"]
     # While it runs, files open as plain text and nothing switches folders.
@@ -434,6 +436,110 @@ def test_background_build_reports_progress(tmp_path, monkeypatch):
     assert reader.call("overview")["stats"]["sessions"] >= 3
     assert reader.file(str(greeting))["tracks"]
     reader.close()
+
+
+@pytest.fixture
+def raw_log_search(monkeypatch):
+    from papertrail import ingest
+
+    original = ingest.prefilter
+
+    def prefilter(*args, **kwargs):
+        return original(*args, **(kwargs | {"opening_only": False}))
+
+    monkeypatch.setattr(ingest, "prefilter", prefilter)
+    return ingest
+
+
+def test_log_search_counts_a_finished_scan_while_an_earlier_one_is_pending(tmp_path, monkeypatch, raw_log_search):
+    from concurrent.futures import ThreadPoolExecutor
+
+    ingest = raw_log_search
+    project = tmp_path / "project"
+    project.mkdir()
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    slow = logs / "a-slow.jsonl"
+    slow.write_bytes(b"{}\n" * 1000)
+    (logs / "b-fast.jsonl").write_text(json.dumps({"cwd": str(project)}) + "\n")
+    arrived, release, counted = threading.Event(), threading.Event(), threading.Event()
+    scan_path = ingest._scan_path
+    search_progress = web.BuildJob.search_progress
+
+    def scan(path, needles):
+        if path == slow:
+            arrived.set()
+            assert release.wait(10)
+        return scan_path(path, needles)
+
+    def report(self, checked, total):
+        search_progress(self, checked, total)
+        if checked == 1:
+            counted.set()
+
+    monkeypatch.setattr(ingest.os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(ingest, "ProcessPoolExecutor", lambda **options: ThreadPoolExecutor(options["max_workers"]))
+    monkeypatch.setattr(ingest, "_scan_path", scan)
+    monkeypatch.setattr(web.BuildJob, "search_progress", report)
+    reader = Reader(project=project)
+    try:
+        reader.start_build(project, roots={"claude-code": logs})
+        assert arrived.wait(10) and counted.wait(10)
+        status = reader.build_status()
+        assert status["stage"] == "find"
+        assert status["log_search"] == {"checked": 1, "total": 2}
+        release.set()
+        status = finished(reader)
+        assert status["complete"] and status["log_search"] is None
+    finally:
+        release.set()
+        reader.close()
+
+
+def test_cancel_log_search_stops_active_scans_without_preparing_the_rest(tmp_path, monkeypatch, raw_log_search):
+    from concurrent.futures import ThreadPoolExecutor
+
+    ingest = raw_log_search
+    project = tmp_path / "project"
+    project.mkdir()
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    for index in range(5):
+        (logs / f"log-{index}.jsonl").write_text("{}\n")
+
+    running = threading.Barrier(3)
+    prepared, stopped = [], []
+    stop = None
+    cache_entry = ingest.ParseCache.entry
+
+    def track_entry(self, name, paths, **options):
+        if options.get("kind") == "path-match":
+            prepared.extend(paths)
+        return cache_entry(self, name, paths, **options)
+
+    def executor(**options):
+        nonlocal stop
+        stop, = options["initargs"]
+        return ThreadPoolExecutor(options["max_workers"])
+
+    def scan(path, needles):
+        running.wait(10)
+        stopped.append(stop.wait(10))
+        return None
+
+    monkeypatch.setattr(ingest.os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(ingest.ParseCache, "entry", track_entry)
+    monkeypatch.setattr(ingest, "ProcessPoolExecutor", executor)
+    monkeypatch.setattr(ingest, "_scan_path", scan)
+    reader = Reader(project=project)
+    try:
+        reader.start_build(project, roots={"claude-code": logs})
+        running.wait(10)
+        assert len(prepared) == 2
+    finally:
+        reader.close()
+    assert stopped == [True, True]
+    assert reader.build_status()["phase"] == "cancelled"
 
 
 def test_background_build_failure_is_reported(tmp_path, monkeypatch):

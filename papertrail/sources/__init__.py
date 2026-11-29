@@ -73,8 +73,9 @@ class ReadProgress:
 class SourcePlan:
     """A file inventory and lazy Codex headers shared by filtering and parsing."""
 
-    def __init__(self, roots, cache, check=None):
+    def __init__(self, roots, cache, check=None, *, parallel_codex=False):
         self.cache, self.check = cache, check
+        self.parallel_codex = parallel_codex
         self.inventory = {}
         for name, path in roots.items():
             root = Path(path).expanduser().resolve()
@@ -108,7 +109,7 @@ class SourcePlan:
             source = SOURCES[name]()
             if name == "codex":
                 headers = self.codex_headers()
-                unit = {"headers": {path: headers[path] for path in paths}}
+                unit = {"headers": {path: headers[path] for path in paths}, "parallel": self.parallel_codex}
             else:
                 unit = {"paths": paths}
             found = list(source.sessions(

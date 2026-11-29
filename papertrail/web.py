@@ -832,6 +832,7 @@ class BuildJob(ReadProgress):
         self.started = self.pass_started = time.monotonic()
         self.finished = None
         self.step = "find"
+        self.log_search = None
         self.read_sessions = self.kept = self.files = None
         self.error = None
 
@@ -849,7 +850,13 @@ class BuildJob(ReadProgress):
             super().begin(phase)
             self.phase, self.step = phase, "find"
             self.pass_started = time.monotonic()
+            self.log_search = None
             self.read_sessions = self.kept = self.files = None
+
+    def search_progress(self, checked, total):
+        self.check()
+        with self.lock:
+            self.log_search = {"checked": checked, "total": total}
 
     def selected(self, read, kept):
         with self.lock:
@@ -892,7 +899,7 @@ class BuildJob(ReadProgress):
         try:
             for _ in ingest(
                 self.store, self.roots, self.requested, progress=self, check=self.check,
-                portable=self.portable, publish=self.publish,
+                portable=self.portable, publish=self.publish, parallel_scan=True, parallel_codex=True,
             ):
                 pass
         except Exception as exc:
@@ -922,6 +929,7 @@ class BuildJob(ReadProgress):
                 "stage": self.phase if self.finished else self.step,
                 "complete": self.complete,
                 "ready": self.store.is_file(),
+                "log_search": self.log_search.copy() if self.log_search is not None else None,
                 "sources": [dict(s) for s in self.sources.values()],
                 "fraction": round(self.fraction(), 4) if self.sources else 0.0,
                 "sessions_read": self.read_sessions,
