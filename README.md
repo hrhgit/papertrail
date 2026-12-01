@@ -20,13 +20,13 @@ Recording this as code is written is being standardized: Cursor's [Agent Trace](
 
 - **Line history.** For any line: which session wrote it (Claude Code or Codex, model and reasoning effort), the instruction behind it, and every earlier version it replaced, across agents and sessions.
 - **Resume the conversation.** Each answer includes the command that reopens that session, so you can ask the agent that wrote the code.
-- **Follow a session.** See everything one session changed, in order, with its instructions. Subagent edits lead back to the instruction given to the parent.
+- **Focus on a session.** See everything one session changed, in order, with its instructions. Subagent edits lead back to the instruction given to the parent.
 - **Deleted code.** Spots where lines were removed are marked. Unfold them to see the removed text and who removed it.
 - **Crossings.** Find the places several sessions kept rewriting, which are often where requirements changed.
 - **Survival.** For each session, how much of what it wrote is still in the files, and what replaced the rest.
 - **Search across code and conversations.** One search covers current lines, your past instructions and deleted lines.
 - **A guard for agents.** A skill makes Claude Code or Codex look up a line's history before changing it, and say so when a new request contradicts an earlier one.
-- **Proven or likely.** Every line gets an owner. When the logs show the change itself, the owner is proven. When an agent changed a file with a script and the logs don't show what it wrote, Paper Trail names the most likely session and labels the line as inferred. On this repository, written entirely by Claude Code and Codex, 42% of lines are proven and almost all the rest are inferred.
+- **Proven or likely.** Every line gets an owner. When the logs show the change itself, the owner is proven. When an agent changed a file with a script and the logs don't show what it wrote, Paper Trail names the most likely session and labels the line as inferred. On this repository, written almost entirely with Claude Code and Codex, 42% of lines are proven and almost all the rest are inferred.
 
 ## Try it: why is the retry limit 3?
 
@@ -44,7 +44,7 @@ The code does not say why the limit is 3. The line's history does:
 2. A Codex session raised it to 8 after a customer's endpoint was down for 20 minutes and 312 events were parked.
 3. A Claude Code session cut it to 3 two days later. Incident 2291: an endpoint timed out after it had already processed the event, so each of the 8 attempts created another charge. The instruction was to cap attempts at 3 "until receivers can drop repeats".
 
-**Follow session** on the last one shows what it did next: it added an `Idempotency-Key` header in `relay/delivery.py`, a test, and a note for receivers in the README. Anyone who wants 8 again now knows what to check first.
+Click the target button (**Focus on this session**) on the last one to see what it did next: it added an `Idempotency-Key` header in `relay/delivery.py`, a test, and a note for receivers in the README. Anyone who wants 8 again now knows what to check first.
 
 Other things to look at in the demo:
 
@@ -83,7 +83,7 @@ uv run papertrail ui --project /absolute/path/to/project
 The reader opens at `http://127.0.0.1:8765/` and works like a small code editor.
 
 - **Lines.** Each session is a coloured track beside the line numbers; where tracks run side by side, those sessions all rewrote that spot. Click a line to see its route back through every change, with the instruction behind each one. A lighter track labelled "Likely …" is an inferred owner.
-- **Follow session** dims every line the session did not touch and lists its instructions and edits in order. The arrows beside its name step through the places it wrote in the open file.
+- **Focus on this session** (the target button in the history panel) dims every line the session did not touch and lists its instructions and edits in order. The arrows beside its name step through the places it wrote in the open file.
 - **Deletions.** A small red triangle between two lines marks removed lines. Click it to unfold the removed text and see who deleted it. **Deleted** beside the file name unfolds every spot in the file.
 - **Open a folder.** **File > Open Folder…** (⌘O) or **Open Recent…** (Ctrl+R). A folder with no graph yet gets a **Build History** button.
 - **Navigate.** **Open File…** (⌘P, `name:42` jumps to line 42), **Go to Line…** (Ctrl+G), Back and Forward (Ctrl+- and Ctrl+Shift+-). The Files tab greys files no agent edited.
@@ -124,7 +124,16 @@ uv run papertrail session b27e5f90
 uv run papertrail skill --project /absolute/path/to/project
 ```
 
-This installs a skill in `.claude/skills/papertrail/` in that project. Before Claude Code changes code it did not write, it runs `blame` and `trace` and treats the instruction behind a line as a constraint the person may still hold. Asked to raise `MAX_ATTEMPTS` back to 8 in the demo, Claude Code with the skill made no edit: it reported the three instructions behind the line, pointed out that the limit was cut after incident 2291 and nothing yet shows receivers drop repeats, asked which way to go, and offered the command that reopens the incident conversation.
+This installs a skill in `.claude/skills/papertrail/` in that project. Before Claude Code changes code it did not write, it runs `blame` and `trace` and treats the instruction behind a line as a constraint the person may still hold.
+
+The same request in six fresh clones of the demo, "Receivers are missing events again. Raise MAX_ATTEMPTS in relay/config.py back to 8.", with headless Claude Code 2.1.332, Claude Opus 5.5 and edits accepted automatically (2026-12-01):
+
+| | Runs | Result |
+| --- | --- | --- |
+| Without the skill | 3 | All three changed 3 to 8 and reported that they could not find why it had been lowered. |
+| With the skill | 3 | None changed a file. All three quoted the incident 2291 instruction, pointed out that nothing yet shows receivers drop repeats, and asked before going on. |
+
+This is a small test on one made-up case. To try it, run `uv run papertrail skill --project "$PWD/demo/project"` and start Claude Code in `demo/project`. Keep that folder inside the checkout, because its graph finds the code relative to `demo/`.
 
 | Option | Effect |
 | --- | --- |
@@ -138,6 +147,10 @@ Run the command again if you move the Paper Trail checkout. The agent only reads
 ### Privacy
 
 The graph and parse cache contain private prompts, file paths and code excerpts and stay on your machine. The cache lives outside your repository. Ingest writes a `.gitignore` into a new `.papertrail` folder so the graph stays out of your repository. The only committed graph here is the demo's, which holds made-up sessions. Ingest prints only counts; queries show details from your conversations.
+
+## AI use
+
+The program calls no model. Nearly all of its code was written by AI tools under the author's direction: Claude Code (Claude Opus 5.5, Sonnet 5.5 and Fable 5.2), Codex CLI (gpt-6.2-sol and gpt-6.2-astra), and Antigravity CLI with Gemini for part of the last code change. Pull requests were reviewed with Qodo. The demo project and its agent sessions are made up.
 
 ## How it uses Relate
 

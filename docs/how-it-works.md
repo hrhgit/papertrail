@@ -117,7 +117,7 @@ Every line gets one of two kinds of owner. A **proven** owner comes from a tool 
 - `trace` and `blame` return the inference's `basis` and `was`.
 - `stats` reports coverage both with and without inferred lines.
 
-This repository was written entirely by Claude Code and Codex. 42% of its current lines have a proven owner, and almost all of the rest are inferred. 90% of the inferred lines come from a command that named the file.
+This repository was written almost entirely with Claude Code and Codex. Edits from any other tool leave no transcript that Paper Trail reads, so they can only be inferred. 42% of its current lines have a proven owner, and almost all of the rest are inferred. 90% of the inferred lines come from a command that named the file.
 
 - **Agent** lines come from a successful supported tool result. A verified structured patch supplies positions. With before/after text alone, the replay trims equal ends and compares the remaining lines. Every contiguous changed block gets a hunk. Unchanged lines keep their owner across whole-file writes.
 - **Inferred** lines are a best guess at who wrote a previously unowned line. The `command` basis uses the latest eligible successful command that named the file in the relevant window. The `nearby` basis uses the nearest preceding proven edit to the file, or the earliest following edit if there is no preceding one. `was` records the original kind, and the linked prompt provides context for the guess. Stats report both proven coverage and coverage including inferred lines.
