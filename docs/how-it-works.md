@@ -10,35 +10,41 @@ Session  -FIRST_PROMPT-> Prompt  -NEXT->    Prompt
 Session  -HAS_PROMPT->   Prompt  -LED_TO->  Edit
 Session  -HAS_EDIT->     Edit    -NEXT->    Edit
 Edit     -TOUCHED->      File    -HAS_RANGE-> Range -FROM-> Hunk
-Edit     -HAS_HUNK->     Hunk    -REPLACED {lines}-> Hunk
+Edit     -HAS_HUNK->     Hunk    -REPLACED {lines, text}-> Hunk
 File     -HAS_HISTORY->  Hunk
 File     -HAS_GAP->      Gap     -FROM->    Hunk
 ```
 
-A session has its own prompt and edit sequences. Independent sessions meet when a hunk replaces lines owned by an earlier hunk. Each edge records how many lines it removed from that writer. A replacement that removes lines from multiple writers has multiple outgoing edges. A file can contain edits from several sessions without any of them crossing. A hunk that only removes lines owns no range, so a `Gap` keeps its spot: `after` counts the current lines above it, and the hunk keeps the removed text in `removed_text` when every removed line was observed.
+A session has its own prompt and edit sequences. Independent sessions meet when a hunk replaces lines owned by an earlier hunk. Each edge records how many lines it removed from that writer. It also keeps their text when every one of them was observed. A replacement that removes lines from multiple writers has multiple outgoing edges. A file can contain edits from several sessions without any of them crossing. A hunk that only removes lines owns no range, so a `Gap` keeps its spot: `after` counts the current lines above it, and the hunk keeps the removed text in `removed_text` when every removed line was observed.
 
-The heart of `trace` is a single Cypher statement. It starts at the current writer (zero hops) and follows `REPLACED` to every predecessor. For each hunk with an edit, it follows `NEXT` directly from that edit to collect the earlier and later files in session order. Run with `--show-cypher` to see the full statement and the conversation fields it returns.
+The CLI's `trace` starts with `TRACE` in `papertrail/queries.py`. It begins at the current writer (zero hops) and follows `REPLACED` along every path to earlier hunks. Run with `--show-cypher` to see the full statements and the conversation fields they return.
 
 ```cypher
 MATCH (f:File {id:$path})-[:HAS_RANGE]->(r:Range)-[:FROM]->(owner:Hunk)
 WHERE r.start <= $line AND r.end >= $line
 MATCH chain=(owner)-[:REPLACED*0..]->(h:Hunk)
 OPTIONAL MATCH (s:Session)-[:HAS_EDIT]->(e:Edit)-[:HAS_HUNK]->(h)
-CALL (e) {
-  MATCH previous=(e)<-[:NEXT*1..]-(prev:Edit)
-  WITH prev, length(previous) AS hops ORDER BY prev.ts, prev.seq, hops DESC
-  RETURN collect(DISTINCT prev.path) AS previous_files
-}
-CALL (e) {
-  MATCH (e)-[:NEXT*1..]->(following:Edit)
-  WITH following ORDER BY following.ts, following.seq
-  RETURN collect(DISTINCT following.path) AS next_files
-}
-RETURN length(chain) AS depth, [n IN nodes(chain) | n.id] AS chain, previous_files, next_files
+…
+RETURN length(chain) AS depth, [n IN nodes(chain) | n.id] AS chain,
+[edge IN relationships(chain) | edge.lines] AS replaced_lines,
+…
 ORDER BY depth, chain
 ```
 
-Shared ancestors appear once for each distinct path to them. The stored line counts describe the hunk as a whole. A many-line rewrite can have several plausible predecessors for one particular line. The traversal preserves all of them.
+In the CLI, shared ancestors appear once for each distinct path to them. To fill `previous_files` and `next_files`, `trace` then reads the matched sessions' ordered edits (`SESSION_EDITS`), falling back to a `NEXT*` traversal (`EDIT_FILES`) only for edits outside a session's ordered edit chain. The stored line counts describe the hunk as a whole. A many-line rewrite can have several plausible predecessors for one particular line, and the traversal preserves all of them.
+
+The reader's line history uses `LINE_HISTORY` in `papertrail/web.py` so each change appears once, at its shortest distance from the current writer:
+
+```cypher
+MATCH (f:File {id:$path})-[:HAS_RANGE]->(r:Range)-[:FROM]->(owner:Hunk)
+WHERE r.start <= $line AND r.end >= $line
+MATCH path=SHORTEST 1 (owner)-[:REPLACED]->{0,}(h:Hunk)
+OPTIONAL MATCH (h)-[gone:REPLACED]->(old:Hunk)
+WITH h, path, collect(CASE WHEN old IS NULL THEN NULL ELSE {id:old.id, text:gone.text} END) AS replaced
+…
+RETURN h.id AS hunk, length(path) AS depth, replaced, …
+ORDER BY depth
+```
 
 ## Open the store
 
@@ -99,7 +105,7 @@ The reader uses the same read-only query layer as the CLI. It listens on loopbac
 
 The reader loads its page files when the server starts, so restart `papertrail ui` to pick up changes. If a tab is still open after a restart, it offers a **Reload** button the next time it contacts the server.
 
-The reader checks that displayed code matches the file at build time before showing line owners, deletion markers or search hit owners. **Outdated · Rebuild** appears when the file has changed. Opening an oversized file shows a size notice and leaves its history markers hidden. Each change in a line's history takes one place in the reader, even when several paths through the graph reach it.
+The reader checks that displayed code matches the file at build time before showing line owners, deletion markers or search hit owners. **Outdated · Rebuild** appears when the file has changed. Opening an oversized file shows a size notice and leaves its history markers hidden. Each change in a line's history takes one place in the reader, at its shortest distance in `LINE_HISTORY`, even when several paths through the graph reach it.
 
 **Import warnings** lists unreadable Codex logs and logs skipped for lack of a decompressor. A compressed log skipped for lack of a decoder counts as a copy when the same-named plain log was read successfully. The warning counts are saved with the graph and are refreshed on a full rebuild. They cover the scanned logs, including logs from other folders.
 
@@ -111,7 +117,7 @@ Every line gets one of two kinds of owner. A **proven** owner comes from a tool 
 - `trace` and `blame` return the inference's `basis` and `was`.
 - `stats` reports coverage both with and without inferred lines.
 
-This repository was written entirely by Claude Code and Codex. 40% of its current lines have a proven owner, and almost all of the rest are inferred. 84% of the inferred lines come from a command that named the file.
+This repository was written entirely by Claude Code and Codex. 42% of its current lines have a proven owner, and almost all of the rest are inferred. 90% of the inferred lines come from a command that named the file.
 
 - **Agent** lines come from a successful supported tool result. A verified structured patch supplies positions. With before/after text alone, the replay trims equal ends and compares the remaining lines. Every contiguous changed block gets a hunk. Unchanged lines keep their owner across whole-file writes.
 - **Inferred** lines are a best guess at who wrote a previously unowned line. The `command` basis uses the latest eligible successful command that named the file in the relevant window. The `nearby` basis uses the nearest preceding proven edit to the file, or the earliest following edit if there is no preceding one. `was` records the original kind, and the linked prompt provides context for the guess. Stats report both proven coverage and coverage including inferred lines.

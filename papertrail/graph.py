@@ -140,10 +140,8 @@ def build(store, sessions, stage=None, portable=None, *, complete=True, import_i
     if base:
         meta["portable"] = os.path.relpath(base, store.parent)
     with TemporaryDirectory(prefix=".papertrail-build-", dir=store.parent) as tmp, ExitStack() as spill:
-        def batches():
-            return RowBatches(tmp, spill, base)
-
-        nodes, edges = defaultdict(batches), defaultdict(batches)
+        nodes = defaultdict(lambda: RowBatches(tmp, spill, base))
+        edges = defaultdict(lambda: RowBatches(tmp, spill, base, is_edge=True))
         edit_rows, unplaced = collect_rows(sessions, nodes, edges, stage)
         if base:
             unplaced = {swap(key, base, ROOT) for key in unplaced}
@@ -252,7 +250,7 @@ def collect_rows(sessions, nodes, edges, stage):
         for h in f.hunks:
             row = {
                 k: v for k, v in vars(h).items()
-                if k not in ("edit", "replaced", "inferred_from", "basis", "was")
+                if k not in ("edit", "replaced", "replaced_text", "inferred_from", "basis", "was")
             }
             if h.kind == "inferred":
                 row.update(basis=h.basis, was=h.was)
@@ -274,7 +272,7 @@ def collect_rows(sessions, nodes, edges, stage):
             elif h.edit:
                 link("Edit", "HAS_HUNK", "Hunk", h.edit, h.id)
             for old, count in h.replaced.items():
-                link("Hunk", "REPLACED", "Hunk", h.id, old, lines=count)
+                link("Hunk", "REPLACED", "Hunk", h.id, old, lines=count, text=h.replaced_text.get(old, ""))
         carried = {origin for _, _, origin in f.ranges} - {h.id for h in f.hunks}
         for origin in carried:
             link("File", "HAS_HISTORY", "Hunk", f.path, origin)
@@ -309,17 +307,25 @@ def estimated_bytes(value):
 class RowBatches:
     """Buffer one batch per row type and spill full batches into the private build directory."""
 
-    def __init__(self, directory, files, base):
+    def __init__(self, directory, files, base, *, is_edge=False):
         self.directory = directory
         self.files = files
         self.base = base
+        self.is_edge = is_edge
         self.pending = []
         self.size = self.count = self.spilled = 0
         self.spool = None
 
     def append(self, row):
         if self.base:
-            row = swap(row, self.base, ROOT)
+            if self.is_edge:
+                row = {
+                    "a": swap(row["a"], self.base, ROOT),
+                    "b": swap(row["b"], self.base, ROOT),
+                    "props": row["props"],
+                }
+            else:
+                row = swap(row, self.base, ROOT)
         size = estimated_bytes(row)
         if self.pending and self.size + size > BATCH_BYTES:
             if self.spool is None:

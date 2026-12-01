@@ -7,7 +7,7 @@ Captured from the bundled demo, run from `demo/project`. Every conversation, nam
 ```console
 $ uv run papertrail ingest --claude-logs ../logs/claude --codex-logs ../logs/codex --project . --portable ..
 {
-  "relationships": 239,
+  "relationships": 241,
   "agents": 2,
   "sessions": 8,
   "prompts": 9,
@@ -17,9 +17,10 @@ $ uv run papertrail ingest --claude-logs ../logs/claude --codex-logs ../logs/cod
   "ranges": 33,
   "lines": {
     "agent": 199,
+    "inferred": 4,
     "baseline": 0,
-    "external": 2,
-    "drift": 2,
+    "external": 0,
+    "drift": 0,
     "unknown": 0
   },
   "files_by_status": {
@@ -43,7 +44,8 @@ $ uv run papertrail ingest --claude-logs ../logs/claude --codex-logs ../logs/cod
     }
   },
   "agent_fraction": 0.9802955665024631,
-  "seconds": 0.04,
+  "agent_plus_inferred_fraction": 1.0,
+  "seconds": 0.206,
   "sources": {
     "claude-code": {
       "failures": {},
@@ -66,7 +68,8 @@ $ uv run papertrail ingest --claude-logs ../logs/claude --codex-logs ../logs/cod
         "route_apply_patch_success": 7,
         "successful_literal_apply_patch": 7,
         "fallback_file_receipts": 7,
-        "retained_files": 7
+        "retained_files": 7,
+        "write_hints": 0
       }
     }
   },
@@ -95,7 +98,8 @@ $ uv run papertrail blame relay/config.py
           Build a small worker that delivers webhook events to customer endpoints. Sign th…
       7 │ 
       8 │ # Seconds to wait for a customer endpoint to answer.
-9-10      external  2026-03-11 12:14:15 UTC  changed between two recorded edits, outside any session
+9-10      Likely codex (nearest recorded edit)  gpt-6.2-astra (high)  2026-03-11 12:14:15 UTC  019573e8  Raise the retry limit
+          Northwind was down for 20 minutes last night and 312 events were parked because …
       9 │ # The load balancer drops idle connections at 15 seconds.
      10 │ TIMEOUT_SECONDS = 10
 11        claude-code  claude-opus-5-5  2026-03-02 09:15:08 UTC  3f9a1c52  Scaffold the webhook relay
@@ -146,7 +150,7 @@ $ uv run papertrail trace relay/config.py:6
 
 ```console
 $ uv run papertrail session b27e5f90
-2026-03-12 16:05:47 UTC Incident 2291: Fabrikam's endpoint timed out after it had already processed the event, so each of our 8 attempts created another charge. Cap attempts at 3 until receivers can drop repeats. Leave the timeout alone, someone tu…
+2026-03-12 16:05:47 UTC Incident 2291: Fabrikam's endpoint timed out after it had already processed the event, so each of our 8 attempts created another charge. Cap attempts at 3 until receivers can drop repeats. Leave the timeout alone, someone tuned it by hand.
 2026-03-12 16:06:08 UTC   Edit  relay/config.py
 2026-03-12 16:06:22 UTC   Edit  README.md
 2026-03-12 16:07:09 UTC Send the event id as an Idempotency-Key header so receivers can drop repeats. Document it for them and add a test.
@@ -174,7 +178,7 @@ $ uv run papertrail crossings
 ```console
 $ uv run papertrail stats
 {
-  "relationships": 239,
+  "relationships": 241,
   "agents": 2,
   "sessions": 8,
   "prompts": 9,
@@ -184,9 +188,10 @@ $ uv run papertrail stats
   "ranges": 33,
   "lines": {
     "agent": 199,
+    "inferred": 4,
     "baseline": 0,
-    "external": 2,
-    "drift": 2,
+    "external": 0,
+    "drift": 0,
     "unknown": 0
   },
   "files_by_status": {
@@ -209,6 +214,7 @@ $ uv run papertrail stats
       "unplaced": 0
     }
   },
-  "agent_fraction": 0.9802955665024631
+  "agent_fraction": 0.9802955665024631,
+  "agent_plus_inferred_fraction": 1.0
 }
 ```

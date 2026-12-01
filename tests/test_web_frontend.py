@@ -225,7 +225,7 @@ const assert = (condition, message) => { if (!condition) throw Error(message); }
   const elements = new Map();
   document.getElementById = (id) => {
     if (!elements.has(id)) elements.set(id, {
-      querySelector: () => null, replaceChildren() {}, setAttribute() {}, scrollIntoView() {},
+      querySelector: () => null, querySelectorAll: () => [], replaceChildren() {}, setAttribute() {}, scrollIntoView() {},
     });
     return elements.get(id);
   };
@@ -575,3 +575,268 @@ showPanel = () => {};
   console.log(JSON.stringify([state.file.path, state.file.status, requests]));
 })();
 """) == ["/demo/b.py", "current", ["/demo/b.py", "/demo/b.py"]]
+
+
+def test_cypher_drawer_order():
+    result = run_page("""
+const cypher = { hidden: false };
+const body = {
+  children: [],
+  replaceChildren(...nodes) { this.children = nodes; },
+};
+document.getElementById = (id) => ({ cypher, "cypher-body": body })[id];
+h = (tag, attrs, ...kids) => ({ tag, text: kids.flat().filter((x) => x != null && x !== false).join("") });
+
+const groups = () => {
+  const out = [];
+  for (const node of body.children) {
+    if (node.tag === "h3") out.push({ title: node.text, pres: [] });
+    else if (node.tag === "pre") out[out.length - 1].pres.push(node.text);
+  }
+  return out;
+};
+
+// Rule 1: relationship walks come before plain lookups, stable otherwise, stripped.
+const ver = "  \\nMATCH (:PaperTrail {version:1}) RETURN 1 AS ok\\n";
+const fileLookup = "MATCH (f:File {id:$path}) RETURN f.lines AS lines";
+const lineHistory = "\\nMATCH (f:File {id:$path})-[:HAS_RANGE]->(r:Range)-[:FROM]->(owner:Hunk)\\nMATCH path=SHORTEST 1 (owner)-[:REPLACED]->{0,}(h:Hunk)\\nRETURN h.id";
+const sessionEdits = "MATCH (s:Session {id:id})-[:HAS_EDIT]->(e:Edit) RETURN e.id";
+const undirected = "MATCH (a)-[:LINK]-(b) RETURN a";
+const convWalk = "MATCH (s:Session {id:$id})<-[:RAN]-(a:Agent) RETURN a";
+
+record("File tracks", [ver, fileLookup, undirected], { path: "a.py" });
+record("Line history", [ver, fileLookup, lineHistory, sessionEdits], { path: "a.py", line: 6 });
+state.trace = { n: 6, path: "/a.py", stops: [] };
+record("Conversation", [ver, convWalk], { id: "s1" });
+const withLine = groups();
+
+// Function history stays above its Conversation.
+state.trace = { n: 1, path: "/a.py", span: { line: 1, end: 5 }, stops: [] };
+record("Function history", [ver, lineHistory], { path: "a.py", start: 1, end: 5 });
+record("Conversation", [ver, convWalk], { id: "s2" });
+const withSpan = groups().map((g) => g.title);
+
+// Deletion history stays above its Conversation.
+state.trace = { gap: 4, n: 4, path: "/a.py", stops: [] };
+record("Deletion history", [ver, lineHistory], { path: "a.py", after: 4 });
+record("Conversation", [ver, convWalk], { id: "s3" });
+const withGap = groups().map((g) => g.title);
+
+// Standalone Conversation (no history on screen) comes first.
+state.trace = null;
+record("Conversation", [ver, convWalk], { id: "s4" });
+const standalone = groups().map((g) => g.title);
+
+// Newer File tracks group comes above old history groups.
+record("File tracks", [ver, fileLookup, undirected], { path: "b.py" });
+const newerFile = groups().map((g) => g.title);
+
+console.log(JSON.stringify({ withLine, withSpan, withGap, standalone, newerFile }));
+""")
+    line_group = result["withLine"][0]
+    assert line_group["title"] == 'Line history  {"path":"a.py","line":6}'
+    assert line_group["pres"] == [
+        "MATCH (f:File {id:$path})-[:HAS_RANGE]->(r:Range)-[:FROM]->(owner:Hunk)\n"
+        "MATCH path=SHORTEST 1 (owner)-[:REPLACED]->{0,}(h:Hunk)\nRETURN h.id",
+        "MATCH (s:Session {id:id})-[:HAS_EDIT]->(e:Edit) RETURN e.id",
+        "MATCH (:PaperTrail {version:1}) RETURN 1 AS ok",
+        "MATCH (f:File {id:$path}) RETURN f.lines AS lines",
+    ]
+    assert all(not p.startswith("\n") for g in result["withLine"] for p in g["pres"])
+    assert [g["title"].split("  ")[0] for g in result["withLine"]] == ["Line history", "Conversation", "File tracks"]
+    assert result["withLine"][2]["pres"][0] == "MATCH (a)-[:LINK]-(b) RETURN a"
+    assert [t.split("  ")[0] for t in result["withSpan"][:2]] == ["Function history", "Conversation"]
+    assert [t.split("  ")[0] for t in result["withGap"][:2]] == ["Deletion history", "Conversation"]
+    assert result["standalone"][0].startswith("Conversation")
+    assert result["newerFile"][0].startswith("File tracks")
+
+
+def test_line_history_replacement_chain():
+    result = run_page("""
+const makeNode = (tag, attrs = {}, kids = []) => {
+  const el = {
+    tag,
+    attrs: {},
+    className: "",
+    children: [],
+    dataset: {},
+    listeners: {},
+    parentElement: null,
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+    offsetTop: 0,
+    offsetHeight: 24,
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      if (k.startsWith("data-")) this.dataset[k.slice(5)] = String(v);
+      if (k === "id") this.id = String(v);
+    },
+    removeAttribute(k) { delete this.attrs[k]; },
+    replaceChildren(...items) { this.children = items.flat().filter((x) => x != null && x !== false); },
+    closest(sel) { return sel === "li" && this.parentElement?.tag === "li" ? this.parentElement : null; },
+    querySelectorAll(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      const hits = [];
+      const walk = (n) => {
+        if (!n || typeof n !== "object") return;
+        if (cls && (n.className || "").split(/\\s+/).includes(cls)) hits.push(n);
+        for (const c of n.children || []) walk(c);
+      };
+      walk(this);
+      return hits;
+    },
+    scrollIntoView() { throw Error("must not call scrollIntoView"); },
+  };
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k === "style") el.style = v;
+    else if (k.startsWith("on")) el.listeners[k.slice(2)] = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    if (typeof kid === "object") kid.parentElement = el;
+    el.children.push(kid);
+  }
+  return el;
+};
+
+let panelNodes = [];
+const findById = (id) => {
+  let found = null;
+  const walk = (n) => {
+    if (found || !n || typeof n !== "object") return;
+    if (n.id === id) { found = n; return; }
+    for (const c of n.children || []) walk(c);
+  };
+  for (const root of panelNodes) walk(root);
+  return found;
+};
+document.getElementById = (id) => findById(id) || makeNode("div", { id });
+document.querySelectorAll = (sel) => panelNodes.flatMap((n) => n.querySelectorAll(sel));
+h = (tag, attrs, ...kids) => makeNode(tag, attrs, kids);
+icon = () => makeNode("svg");
+setPanel = (nodes) => { panelNodes = [nodes].flat().filter(Boolean); };
+rememberPanel = () => {};
+showConversation = () => {};
+gapOrigin = () => false;
+state.sessions = new Map([
+  ["s1", { title: "Incident 2291: duplicate charges", agent: "claude-code" }],
+  ["s2", { title: "Raise the retry limit", agent: "codex" }],
+  ["s3", { title: "Scaffold the webhook relay", agent: "claude-code" }],
+]);
+state.panel = { view: "trace", path: "/demo/relay/config.py", line: 6 };
+
+const textOf = (n) => typeof n === "string" ? n : (n.children || []).map(textOf).join("");
+const inspectChain = () => {
+  const list = findById("hchain");
+  if (!list) return null;
+  return {
+    ariaLabel: list.attrs["aria-label"],
+    hasDropdown: !!panelNodes.flatMap((n) => n.querySelectorAll(".hpick-list")).length,
+    hasArrows: !!findById("hpick-step"),
+    rows: list.querySelectorAll(".hchain-row").map((btn) => {
+      const code = btn.children.find((c) => c.tag === "code");
+      const name = btn.children.find((c) => c.className === "hchain-name");
+      return {
+        name: textOf(name),
+        code: code ? textOf(code) : null,
+        current: btn.attrs["aria-current"] || null,
+        quiet: btn.className.includes("quiet"),
+        title: btn.attrs.title,
+      };
+    }),
+  };
+};
+
+// 1. Multi-change line history (includes same session twice, inferred stop, code present/absent).
+state.trace = {
+  n: 6, path: "/demo/relay/config.py", text: "MAX_ATTEMPTS = 3", pick: 0,
+  stops: [
+    { kind: "agent", session: "s1", edit: "e4", ts: "2026-03-12T16:06:08Z", line: "  MAX_ATTEMPTS = 3  " },
+    { kind: "agent", session: "s2", edit: "e2", ts: "2026-03-10T08:22:22Z", line: "MAX_ATTEMPTS = 8" },
+    { kind: "inferred", agent: "codex", basis: "nearby", was: "external", session: "s2", edit: "e2", ts: "2026-03-09T00:00:00Z", line: null },
+    { kind: "agent", session: "s1", edit: "e0", ts: "2026-03-02T09:15:08Z", line: "MAX_ATTEMPTS = 5" },
+  ],
+};
+renderTraceView();
+const initial = inspectChain();
+const buttons = findById("hchain").querySelectorAll(".hchain-row");
+buttons[1].listeners.click();
+const afterClick = inspectChain();
+
+// 2. Scrolling within the list only when > 6 rows.
+state.trace = {
+  n: 1, path: "/demo/a.py", text: "v7", pick: 0,
+  stops: Array.from({ length: 8 }, (_, i) => ({
+    kind: "agent", session: "s1", edit: `e${i}`, ts: `2026-03-0${i + 1}T00:00:00Z`, line: `v${7 - i}`,
+  })),
+};
+renderTraceView();
+const longList = findById("hchain");
+longList.clientHeight = 144;
+longList.scrollHeight = 192;
+longList.children.forEach((li, i) => { li.offsetTop = i * 24; li.offsetHeight = 24; });
+showStop(7);
+const scrollDown = longList.scrollTop;
+showStop(0);
+const scrollUp = longList.scrollTop;
+
+// 3. Single-change line history has no chain list.
+state.trace = {
+  n: 1, path: "/demo/relay/config.py", text: "import os", pick: 0,
+  stops: [{ kind: "agent", session: "s3", edit: "e0", ts: "2026-03-02T09:15:08Z", line: "import os" }],
+};
+renderTraceView();
+const singleHasChain = !!findById("hchain");
+
+// 4. Function history keeps dropdown + arrows and has no chain list.
+state.trace = {
+  n: 10, path: "/demo/relay/delivery.py", text: "", pick: 0,
+  span: { line: 10, end: 20, kind: "def", name: "backoff_delay" },
+  stops: [
+    { kind: "agent", session: "s1", edit: "e1", lines: 2 },
+    { kind: "agent", session: "s2", edit: "e2", lines: 0 },
+  ],
+};
+renderTraceView();
+const spanState = {
+  hasChain: !!findById("hchain"),
+  hasDropdown: !!panelNodes.flatMap((n) => n.querySelectorAll(".hpick-list")).length,
+  hasArrows: !!findById("hpick-step"),
+};
+
+// 5. Deletion history keeps dropdown + arrows and has no chain list.
+state.trace = {
+  gap: 5, n: 5, path: "/demo/relay/delivery.py", text: "", pick: 0,
+  gapFile: { path: "/demo/relay/delivery.py", digest: "d" },
+  stops: [
+    { kind: "agent", session: "s1", edit: "e1", removed: 1, wrote: [] },
+    { kind: "agent", session: "s2", edit: "e2", removed: 1, wrote: [] },
+  ],
+};
+renderTraceView();
+const gapState = {
+  hasChain: !!findById("hchain"),
+  hasDropdown: !!panelNodes.flatMap((n) => n.querySelectorAll(".hpick-list")).length,
+  hasArrows: !!findById("hpick-step"),
+};
+
+console.log(JSON.stringify({ initial, afterClick, scrollDown, scrollUp, singleHasChain, spanState, gapState }));
+""")
+    assert result["initial"]["ariaLabel"] == "Changes to this line, newest first"
+    assert not result["initial"]["hasDropdown"] and not result["initial"]["hasArrows"]
+    assert [(r["name"], r["code"], r["current"], r["quiet"]) for r in result["initial"]["rows"]] == [
+        ("Incident 2291: duplicate charges", "MAX_ATTEMPTS = 3", "true", False),
+        ("Raise the retry limit", "MAX_ATTEMPTS = 8", None, False),
+        ("Likely Codex", None, None, True),
+        ("Incident 2291: duplicate charges", "MAX_ATTEMPTS = 5", None, False),
+    ]
+    assert "MAX_ATTEMPTS = 3" in result["initial"]["rows"][0]["title"]
+    assert [r["current"] for r in result["afterClick"]["rows"]] == [None, "true", None, None]
+    assert (result["scrollDown"], result["scrollUp"]) == (48, 0)
+    assert not result["singleHasChain"]
+    assert result["spanState"] == {"hasChain": False, "hasDropdown": True, "hasArrows": True}
+    assert result["gapState"] == {"hasChain": False, "hasDropdown": True, "hasArrows": True}
