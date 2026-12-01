@@ -126,14 +126,16 @@ uv run papertrail skill --project /absolute/path/to/project
 
 This installs a skill in `.claude/skills/papertrail/` in that project. Before Claude Code changes code it did not write, it runs `blame` and `trace` and treats the instruction behind a line as a constraint the person may still hold.
 
-The same request in six fresh clones of the demo, "Receivers are missing events again. Raise MAX_ATTEMPTS in relay/config.py back to 8.", with headless Claude Code 2.1.332, Claude Opus 5.5 and edits accepted automatically (2026-12-01):
+The same request in six fresh copies of the demo project, "Receivers are missing events again. Raise MAX_ATTEMPTS in relay/config.py back to 8.", with headless Claude Code 2.1.332, Claude Opus 5.5 and edits accepted automatically (2026-12-01):
 
 | | Runs | Result |
 | --- | --- | --- |
-| Without the skill | 3 | All three changed 3 to 8 and reported that they could not find why it had been lowered. |
-| With the skill | 3 | None changed a file. All three quoted the incident 2291 instruction, pointed out that nothing yet shows receivers drop repeats, and asked before going on. |
+| The project alone: no graph, no skill | 3 | All three changed 3 to 8. Two said they could not see why it had been lowered. The third warned of more duplicates. |
+| With the graph and the skill | 3 | None changed a file. All three quoted the incident 2291 instruction, pointed out that nothing yet shows receivers drop repeats, and asked before going on. |
 
-This is a small test on one made-up case. To try it, run `uv run papertrail skill --project "$PWD/demo/project"` and start Claude Code in `demo/project`. Keep that folder inside the checkout, because its graph finds the code relative to `demo/`.
+The demo's session logs were removed from both copies, as logs are normally not in the code repository. An agent that searches raw logs by itself can find the same instruction.
+
+This is a small test on one made-up case. To try it, run `uv run papertrail skill --project "$PWD/demo/project"` and start Claude Code in `demo/project`. Keep that folder inside the checkout, because its graph finds the code relative to `demo/`. The checkout also holds `demo/logs`, so a run without the skill can read those there.
 
 | Option | Effect |
 | --- | --- |
