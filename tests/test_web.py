@@ -1041,7 +1041,24 @@ def test_reader_trace_line_versions_and_limit_edge_cases(tmp_path):
         assert [r["line"] for r in q.trace(pair, 1)["rows"]] == ["alpha = 10", None]
         assert [r["line"] for r in q.trace(pair, 2)["rows"]] == ["beta = 20", None]
 
-    # A hunk replacing one line each from two writers gives each writer its own line.
+    # One line growing into two, and the change under it, leave the older lines unknown.
+    grown = (tmp_path / "grown.py").resolve()
+    grown_states = ["", "first\n", "second\n", "second a\nsecond b\n", "third a\nsecond b\n"]
+    grown_sessions = [
+        Session(
+            f"g{i}", "fiction", "/synthetic",
+            edits=[Edit(f"ge{i}", 1, f"2025-01-01T00:00:0{i}Z", "Edit", str(grown), None, "m", old, new)],
+        )
+        for i, (old, new) in enumerate(zip(grown_states, grown_states[1:]))
+    ]
+    grown.write_text(grown_states[-1])
+    grown_store = tmp_path / "grown.rl"
+    build(grown_store, grown_sessions)
+    with ReaderQueries(grown_store) as q:
+        assert [r["line"] for r in q.trace(grown, 1)["rows"]] == ["third a", "second a", None, None]
+        assert [r["line"] for r in q.trace(grown, 2)["rows"]] == ["second b", None, None]
+
+    # A hunk merging lines from two writers has no single earlier line.
     merged = (tmp_path / "merged.py").resolve()
     merged_states = ["", "from zero\nkeep\n", "from zero\nfrom one\n", "merged\n"]
     merged_sessions = [
@@ -1058,8 +1075,8 @@ def test_reader_trace_line_versions_and_limit_edge_cases(tmp_path):
         rows = q.trace(merged, 1)["rows"]
     assert [(r["edit"], r["line"]) for r in rows] == [
         ("me2", "merged"),
-        ("me0", "from zero"),
-        ("me1", "from one"),
+        ("me0", None),
+        ("me1", None),
     ]
 
     # Multiple OWNER rows for one hunk stay intact and limit counts distinct hunks.
@@ -1077,12 +1094,12 @@ def test_reader_trace_line_versions_and_limit_edge_cases(tmp_path):
     assert [(r["edit"], r["line"]) for r in full["rows"]] == [
         ("me2", "merged"),
         ("me2", "merged"),
-        ("me0", "from zero"),
-        ("me1", "from one"),
+        ("me0", None),
+        ("me1", None),
     ]
     assert one["truncated"] and len(one["rows"]) == 2 and all(r["depth"] == 0 for r in one["rows"])
 
-    # Portable builds do not rewrite source text stored on REPLACED edges.
+    # A shared graph stores replaced lines without the builder's folder, and reads them back whole.
     literal = (tmp_path / "literal.py").resolve()
     before_line = f'ROOT_DIR = "{tmp_path}"\n'
     literal_sessions = [
@@ -1094,15 +1111,18 @@ def test_reader_trace_line_versions_and_limit_edge_cases(tmp_path):
     build(literal_store, literal_sessions, portable=tmp_path)
     with relate.connect(str(literal_store), read_only=True) as db:
         edge_text = db.execute("MATCH ()-[r:REPLACED]->() RETURN r.text AS text").data()[0]["text"]
-    assert edge_text == before_line
+    assert edge_text and str(tmp_path) not in edge_text
+    with ReaderQueries(literal_store) as q:
+        assert [r["line"] for r in q.trace(literal, 1)["rows"]] == ['ROOT_DIR = "fixed"', before_line.rstrip()]
 
-    # Direct pure helper check for missing/None text and BFS parent precedence.
-    assert web.line_versions(
-        ["h2", "h1", "h0"],
-        {
-            "h2": [{"id": "h1", "text": None}, {"id": "h0", "text": "direct\n"}],
-            "h1": [{"id": "h0", "text": "later\n"}],
-            "h0": [],
-        },
-        "top",
-    ) == {"h2": "top", "h1": None, "h0": "direct"}
+    # A line that can't be read, replaced lines nobody recorded, or a missing text stop the chain there.
+    def change(added, removed, *replaced):
+        return {"added": added, "removed": removed, "replaced": [dict(zip(("id", "lines", "text"), r)) for r in replaced]}
+
+    root = change(1, 0)
+    for changes, expected in (
+        ({"h2": change(1, 1, ("h1", 1, "mid\n")), "h1": change(1, 1, ("h0", 1, "low\n")), "h0": root}, [None, "mid", "low"]),
+        ({"h2": change(1, 2, ("h1", 1, "mid\n")), "h1": change(1, 1, ("h0", 1, "low\n")), "h0": root}, [None, None, None]),
+        ({"h2": change(1, 1, ("h1", 1, None)), "h1": change(1, 1, ("h0", 1, "low\n")), "h0": root}, [None, None, None]),
+    ):
+        assert list(web.line_versions(["h2", "h1", "h0"], changes, None).values()) == expected

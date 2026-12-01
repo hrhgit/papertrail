@@ -184,10 +184,10 @@ LINE_HISTORY = (
 WHERE r.start <= $line AND r.end >= $line
 MATCH path=SHORTEST 1 (owner)-[:REPLACED]->{0,}(h:Hunk)
 OPTIONAL MATCH (h)-[gone:REPLACED]->(old:Hunk)
-WITH h, path, collect(CASE WHEN old IS NULL THEN NULL ELSE {id:old.id, text:gone.text} END) AS replaced
+WITH h, path, collect(CASE WHEN old IS NULL THEN NULL ELSE {id:old.id, lines:gone.lines, text:gone.text} END) AS replaced
 """
     + OWNER
-    + "RETURN h.id AS hunk, length(path) AS depth, replaced,\n"
+    + "RETURN h.id AS hunk, length(path) AS depth, h.added AS added, h.removed AS removed, replaced,\n"
     + TRACE_CONTEXT
     + FIELDS
     + " ORDER BY depth"
@@ -512,25 +512,25 @@ def line_ancestors(owner, edges):
         frontier, depth = following, depth + 1
 
 
-def line_versions(order, replaced, current):
-    """Track one line's text back through its replacements; None when ambiguous.
+def line_versions(order, changes, current):
+    """One line's text at each change in `order`, or None where it can't be known.
 
-    `order` lists hunk IDs in BFS order from the current owner. `replaced` maps
-    each hunk ID to its `[{id, text}, ...]` predecessor entries.
+    Going back continues only through a change that wrote a single line and
+    replaced lines of one earlier change, all known and all the same.
     """
-    if not order:
-        return {}
-    lines = {order[0]: current}
-    taken = {}
+    versions = dict.fromkeys(order)
+    text = current
     for hunk in order:
-        for edge in replaced.get(hunk) or ():
-            if edge is not None:
-                taken.setdefault(edge["id"], edge.get("text"))
-    for hunk in order[1:]:
-        text = taken.get(hunk)
-        distinct = list(dict.fromkeys(display_lines(text))) if isinstance(text, str) else []
-        lines[hunk] = distinct[0] if len(distinct) == 1 else None
-    return lines
+        versions[hunk] = text
+        change = changes[hunk]
+        if change["added"] != 1 or len(change["replaced"]) != 1:
+            break
+        (edge,) = change["replaced"]
+        distinct = set(display_lines(edge["text"] or ""))
+        if edge["lines"] != change["removed"] or len(distinct) != 1:
+            break
+        (text,) = distinct
+    return versions
 
 
 def remember(cache, key, value):
@@ -673,23 +673,19 @@ class ReaderQueries(Queries):
             self._bounds(info, line, line)
             raw = self._run(LINE_HISTORY, path=path, line=line)
             if raw:
-                replaced, edges = {}, {}
-                for row in raw:
-                    hunk = row["hunk"]
-                    if hunk not in replaced:
-                        items = [e for e in (row["replaced"] or ()) if e is not None]
-                        replaced[hunk] = items
-                        edges[hunk] = [e["id"] for e in items]
+                changes = {
+                    row["hunk"]: {key: row.pop(key) for key in ("added", "removed", "replaced")} for row in raw
+                }
+                edges = {hunk: [e["id"] for e in change["replaced"]] for hunk, change in changes.items()}
                 order = [hunk for hunk, _ in line_ancestors(raw[0]["hunk"], edges)]
                 truncated = limit is not None and len(order) > limit
                 kept = order[:limit]
                 rank = {hunk: i for i, hunk in enumerate(kept)}
-                versions = line_versions(kept, replaced, read_line(path, line))
+                versions = line_versions(kept, changes, read_line(path, line))
                 rows = [row for row in raw if row["hunk"] in rank]
                 rows.sort(key=lambda row: rank[row["hunk"]])
                 for row in rows:
-                    row["line"] = versions.get(row["hunk"])
-                    row.pop("replaced", None)
+                    row["line"] = versions[row["hunk"]]
                 self._add_trace_files(rows)
         return {
             "path": path, "rows": rows, "stale": stale, "reload": reload,

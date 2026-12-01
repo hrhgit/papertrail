@@ -40,9 +40,9 @@ MATCH (f:File {id:$path})-[:HAS_RANGE]->(r:Range)-[:FROM]->(owner:Hunk)
 WHERE r.start <= $line AND r.end >= $line
 MATCH path=SHORTEST 1 (owner)-[:REPLACED]->{0,}(h:Hunk)
 OPTIONAL MATCH (h)-[gone:REPLACED]->(old:Hunk)
-WITH h, path, collect(CASE WHEN old IS NULL THEN NULL ELSE {id:old.id, text:gone.text} END) AS replaced
+WITH h, path, collect(CASE WHEN old IS NULL THEN NULL ELSE {id:old.id, lines:gone.lines, text:gone.text} END) AS replaced
 …
-RETURN h.id AS hunk, length(path) AS depth, replaced, …
+RETURN h.id AS hunk, length(path) AS depth, h.added AS added, h.removed AS removed, replaced, …
 ORDER BY depth
 ```
 

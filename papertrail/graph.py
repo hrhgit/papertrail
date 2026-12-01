@@ -140,8 +140,10 @@ def build(store, sessions, stage=None, portable=None, *, complete=True, import_i
     if base:
         meta["portable"] = os.path.relpath(base, store.parent)
     with TemporaryDirectory(prefix=".papertrail-build-", dir=store.parent) as tmp, ExitStack() as spill:
-        nodes = defaultdict(lambda: RowBatches(tmp, spill, base))
-        edges = defaultdict(lambda: RowBatches(tmp, spill, base, is_edge=True))
+        def batches():
+            return RowBatches(tmp, spill, base)
+
+        nodes, edges = defaultdict(batches), defaultdict(batches)
         edit_rows, unplaced = collect_rows(sessions, nodes, edges, stage)
         if base:
             unplaced = {swap(key, base, ROOT) for key in unplaced}
@@ -307,25 +309,17 @@ def estimated_bytes(value):
 class RowBatches:
     """Buffer one batch per row type and spill full batches into the private build directory."""
 
-    def __init__(self, directory, files, base, *, is_edge=False):
+    def __init__(self, directory, files, base):
         self.directory = directory
         self.files = files
         self.base = base
-        self.is_edge = is_edge
         self.pending = []
         self.size = self.count = self.spilled = 0
         self.spool = None
 
     def append(self, row):
         if self.base:
-            if self.is_edge:
-                row = {
-                    "a": swap(row["a"], self.base, ROOT),
-                    "b": swap(row["b"], self.base, ROOT),
-                    "props": row["props"],
-                }
-            else:
-                row = swap(row, self.base, ROOT)
+            row = swap(row, self.base, ROOT)
         size = estimated_bytes(row)
         if self.pending and self.size + size > BATCH_BYTES:
             if self.spool is None:
