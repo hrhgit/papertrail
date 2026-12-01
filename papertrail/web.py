@@ -30,7 +30,6 @@ from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files as package_files
-from itertools import islice
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -40,7 +39,7 @@ from .graph import portable_root
 from .ingest import ingest
 from .logfile import open_log
 from .queries import (
-    FIELDS, INFERENCE_OWNER, OWNER, RANGE, REPLACED_EDGES, TRACE_CONTEXT, Queries, file_version, snapshot_changed,
+    FIELDS, INFERENCE_OWNER, OWNER, RANGE, TRACE_CONTEXT, Queries, file_version, snapshot_changed,
 )
 from .sources import DEFAULT_LOGS, SOURCES, ReadProgress
 from .transcript import conversation, conversation_version, written_diff
@@ -178,20 +177,21 @@ OPTIONAL MATCH (e)-[:TOUCHED]->(f:File)
 RETURN CASE WHEN f.status IN ['missing', 'unreadable'] THEN f.status ELSE 'unknown' END AS kind,
 sum(lines) AS lines ORDER BY lines DESC, kind"""
 
-LINE_OWNER = RANGE + """
+# Every change on a line's history, each once at its shortest distance.
+LINE_HISTORY = (
+    RANGE
+    + """
 WHERE r.start <= $line AND r.end >= $line
-RETURN owner.id AS hunk"""
-
-LINE_PREDECESSORS = """
-UNWIND $hunks AS hunk
-MATCH (h:Hunk {id:hunk})-[:REPLACED]->(old:Hunk)
-RETURN hunk, old.id AS old"""
-
-LINE_CHANGES = ("""
-UNWIND $changes AS change
-MATCH (h:Hunk {id:change.hunk})
-""" + OWNER + """
-RETURN h.id AS hunk, change.depth AS depth, """ + TRACE_CONTEXT + FIELDS + " ORDER BY change.rank")
+MATCH path=SHORTEST 1 (owner)-[:REPLACED]->{0,}(h:Hunk)
+OPTIONAL MATCH (h)-[gone:REPLACED]->(old:Hunk)
+WITH h, path, collect(CASE WHEN old IS NULL THEN NULL ELSE {id:old.id, lines:gone.lines, text:gone.text} END) AS replaced
+"""
+    + OWNER
+    + "RETURN h.id AS hunk, length(path) AS depth, h.added AS added, h.removed AS removed, replaced,\n"
+    + TRACE_CONTEXT
+    + FIELDS
+    + " ORDER BY depth"
+)
 
 # Every change on the lineage of a span of lines: one row per range and hunk.
 SPAN = ("""
@@ -490,14 +490,19 @@ def file_view(view, window):
     return result
 
 
-def line_ancestors(owner, read_edges):
+def read_line(path, line):
+    """Read one 1-based display line the same way file_view does, or None on error."""
+    lines, _, _, _ = read_window(path, line, line)
+    return lines[0] if lines else None
+
+
+def line_ancestors(owner, edges):
     """Visit each change once, nearest first, with ties in path order."""
     frontier, depth = [owner], 0
     seen = {owner}
     while frontier:
         for hunk in frontier:
             yield hunk, depth
-        edges = read_edges(frontier)
         following = []
         for hunk in frontier:
             for earlier in sorted(edges.get(hunk, ())):
@@ -505,6 +510,27 @@ def line_ancestors(owner, read_edges):
                     seen.add(earlier)
                     following.append(earlier)
         frontier, depth = following, depth + 1
+
+
+def line_versions(order, changes, current):
+    """One line's text at each change in `order`, or None where it can't be known.
+
+    Going back continues only through a change that wrote a single line and
+    replaced lines of one earlier change, all known and all the same.
+    """
+    versions = dict.fromkeys(order)
+    text = current
+    for hunk in order:
+        versions[hunk] = text
+        change = changes[hunk]
+        if change["added"] != 1 or len(change["replaced"]) != 1:
+            break
+        (edge,) = change["replaced"]
+        distinct = set(display_lines(edge["text"] or ""))
+        if edge["lines"] != change["removed"] or len(distinct) != 1:
+            break
+        (text,) = distinct
+    return versions
 
 
 def remember(cache, key, value):
@@ -631,15 +657,6 @@ class ReaderQueries(Queries):
     def _written(self, items):
         fill_written_diffs(items, self.conversation_hunks)
 
-    def _line_predecessors(self, hunks):
-        # Reuse the file tracks' graph cache when it is already available.
-        if hasattr(self, "_lineage"):
-            return self._lineage[0]
-        edges = {}
-        for row in self._run(LINE_PREDECESSORS, hunks=hunks):
-            edges.setdefault(row["hunk"], []).append(row["old"])
-        return edges
-
     def _file_staleness(self, path, info, digest):
         stale = self._stale(path, info)
         reload = bool(digest and info["sha"] and digest != info["sha"] and not stale)
@@ -654,17 +671,21 @@ class ReaderQueries(Queries):
         rows, truncated = [], False
         if not (stale or reload):
             self._bounds(info, line, line)
-            owners = self._run(LINE_OWNER, path=path, line=line)
-            if owners:
-                if hasattr(self, "_lineage"):
-                    self.statements.append(REPLACED_EDGES.strip())
-                ancestors = line_ancestors(owners[0]["hunk"], self._line_predecessors)
-                changes = list(islice(ancestors, None if limit is None else limit + 1))
-                truncated = limit is not None and len(changes) > limit
-                rows = self._run(LINE_CHANGES, changes=[
-                    {"hunk": hunk, "depth": depth, "rank": rank}
-                    for rank, (hunk, depth) in enumerate(changes[:limit])
-                ])
+            raw = self._run(LINE_HISTORY, path=path, line=line)
+            if raw:
+                changes = {
+                    row["hunk"]: {key: row.pop(key) for key in ("added", "removed", "replaced")} for row in raw
+                }
+                edges = {hunk: [e["id"] for e in change["replaced"]] for hunk, change in changes.items()}
+                order = [hunk for hunk, _ in line_ancestors(raw[0]["hunk"], edges)]
+                truncated = limit is not None and len(order) > limit
+                kept = order[:limit]
+                rank = {hunk: i for i, hunk in enumerate(kept)}
+                versions = line_versions(kept, changes, read_line(path, line))
+                rows = [row for row in raw if row["hunk"] in rank]
+                rows.sort(key=lambda row: rank[row["hunk"]])
+                for row in rows:
+                    row["line"] = versions[row["hunk"]]
                 self._add_trace_files(rows)
         return {
             "path": path, "rows": rows, "stale": stale, "reload": reload,

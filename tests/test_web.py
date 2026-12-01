@@ -9,8 +9,9 @@ from http.server import HTTPServer
 from pathlib import Path
 
 import pytest
+import relate
 
-from papertrail import web
+from papertrail import queries, web
 from papertrail.graph import build
 from papertrail.model import Edit, Read, Replacement, Session
 from papertrail.sources import ClaudeCodeSource
@@ -107,11 +108,20 @@ def test_reader_trace_caps_distinct_changes_after_branches_rejoin(tmp_path, monk
     assert len(edits) == len(set(edits)) == 25
     assert (edits[0], edits[-1], result["truncated"]) == ("e24", "e0", False)
     assert capped["truncated"] and capped["rows"] == result["rows"][:4]
+    assert result["cypher"].count(web.LINE_HISTORY.strip()) == 1
+    assert queries.REPLACED_EDGES.strip() not in result["cypher"]
+    assert not any(
+        k in row
+        for row in result["rows"]
+        for k in ("replaced", "text", "removed_text", "added", "removed")
+    )
     with ReaderQueries(store) as q:
         q.file(path)
+        monkeypatch.setattr(q, "_read_lineage", full_lineage)
         warm = q.trace(path, 1, limit=200)
     assert warm["rows"] == result["rows"]
-    assert warm["cypher"].count(web.REPLACED_EDGES.strip()) == 1
+    assert warm["cypher"].count(web.LINE_HISTORY.strip()) == 1
+    assert queries.REPLACED_EDGES.strip() not in warm["cypher"]
 
 
 def test_overview(store):
@@ -955,3 +965,164 @@ def test_reader_answers_from_complete_graph_throughout_rebuild(tmp_path, monkeyp
     finally:
         release.set()
         reader.close()
+
+
+def test_reader_trace_demo_single_statement_and_line_chain(tmp_path):
+    demo_project = Path(__file__).parent.parent / "demo/project"
+    # Copy only demo/project (without demo/logs) to prove line text comes from the graph alone.
+    copied = tmp_path / "demo/project"
+    shutil.copytree(demo_project, copied, ignore=shutil.ignore_patterns(".pytest_cache", "__pycache__"))
+    config = (copied / "relay/config.py").resolve()
+    store = copied / ".papertrail/graph.rl"
+    with ReaderQueries(store) as q:
+        full = q.trace(config, 6)
+        capped = q.trace(config, 6, limit=2)
+        exact = q.trace(config, 6, limit=3)
+        ambiguous = q.trace(config, 12)
+    assert full["cypher"].count(web.LINE_HISTORY.strip()) == 1
+    assert any("SHORTEST 1 (owner)-[:REPLACED]->{0,}(h:Hunk)" in s for s in full["cypher"])
+    assert queries.REPLACED_EDGES.strip() not in full["cypher"]
+    assert all(not Path(r["log_path"]).exists() for r in full["rows"])
+    assert [r["line"] for r in full["rows"]] == [
+        "MAX_ATTEMPTS = 3",
+        "MAX_ATTEMPTS = 8",
+        "MAX_ATTEMPTS = 5",
+    ]
+    assert [r["depth"] for r in full["rows"]] == [0, 1, 2]
+    assert not full["truncated"] and not exact["truncated"] and exact["rows"] == full["rows"]
+    assert capped["truncated"] and capped["rows"] == full["rows"][:2]
+    assert [r["line"] for r in ambiguous["rows"]] == [
+        "# The wait doubles after every failed attempt, up to the cap.",
+        None,
+    ]
+    for row in full["rows"]:
+        assert not ({"replaced", "text", "removed_text", "added", "removed"} & row.keys())
+
+    # Old graph without REPLACED.text yields None for earlier changes.
+    with relate.connect(str(store)) as db:
+        db.autocommit = True
+        db.execute("MATCH ()-[r:REPLACED]->() REMOVE r.text")
+    with ReaderQueries(store) as q:
+        legacy = q.trace(config, 6)
+    assert [r["line"] for r in legacy["rows"]] == ["MAX_ATTEMPTS = 3", None, None]
+
+
+def test_reader_trace_line_versions_and_limit_edge_cases(tmp_path):
+    # Several identical removed lines yield that line.
+    dup = (tmp_path / "dup.py").resolve()
+    dup_states = ["", "same\nsame\n", "one\n"]
+    dup_sessions = [
+        Session(
+            f"d{i}", "fiction", "/synthetic",
+            edits=[Edit(f"de{i}", 1, f"2025-01-01T00:00:0{i}Z", "Edit", str(dup), None, "m", old, new)],
+        )
+        for i, (old, new) in enumerate(zip(dup_states, dup_states[1:]))
+    ]
+    dup.write_text(dup_states[-1])
+    dup_store = tmp_path / "dup.rl"
+    build(dup_store, dup_sessions)
+    with ReaderQueries(dup_store) as q:
+        assert [r["line"] for r in q.trace(dup, 1)["rows"]] == ["one", "same"]
+
+    # A multi-line rewrite with distinct lines yields None for its predecessor.
+    pair = (tmp_path / "pair.py").resolve()
+    pair_states = ["", "alpha = 1\nbeta = 2\n", "alpha = 10\nbeta = 20\n"]
+    pair_sessions = [
+        Session(
+            f"p{i}", "fiction", "/synthetic",
+            edits=[Edit(f"pe{i}", 1, f"2025-01-01T00:00:0{i}Z", "Edit", str(pair), None, "m", old, new)],
+        )
+        for i, (old, new) in enumerate(zip(pair_states, pair_states[1:]))
+    ]
+    pair.write_text(pair_states[-1])
+    pair_store = tmp_path / "pair.rl"
+    build(pair_store, pair_sessions)
+    with ReaderQueries(pair_store) as q:
+        assert [r["line"] for r in q.trace(pair, 1)["rows"]] == ["alpha = 10", None]
+        assert [r["line"] for r in q.trace(pair, 2)["rows"]] == ["beta = 20", None]
+
+    # One line growing into two, and the change under it, leave the older lines unknown.
+    grown = (tmp_path / "grown.py").resolve()
+    grown_states = ["", "first\n", "second\n", "second a\nsecond b\n", "third a\nsecond b\n"]
+    grown_sessions = [
+        Session(
+            f"g{i}", "fiction", "/synthetic",
+            edits=[Edit(f"ge{i}", 1, f"2025-01-01T00:00:0{i}Z", "Edit", str(grown), None, "m", old, new)],
+        )
+        for i, (old, new) in enumerate(zip(grown_states, grown_states[1:]))
+    ]
+    grown.write_text(grown_states[-1])
+    grown_store = tmp_path / "grown.rl"
+    build(grown_store, grown_sessions)
+    with ReaderQueries(grown_store) as q:
+        assert [r["line"] for r in q.trace(grown, 1)["rows"]] == ["third a", "second a", None, None]
+        assert [r["line"] for r in q.trace(grown, 2)["rows"]] == ["second b", None, None]
+
+    # A hunk merging lines from two writers has no single earlier line.
+    merged = (tmp_path / "merged.py").resolve()
+    merged_states = ["", "from zero\nkeep\n", "from zero\nfrom one\n", "merged\n"]
+    merged_sessions = [
+        Session(
+            f"m{i}", "fiction", "/synthetic",
+            edits=[Edit(f"me{i}", 1, f"2025-01-01T00:00:0{i}Z", "Edit", str(merged), None, "m", old, new)],
+        )
+        for i, (old, new) in enumerate(zip(merged_states, merged_states[1:]))
+    ]
+    merged.write_text(merged_states[-1])
+    merged_store = tmp_path / "merged.rl"
+    build(merged_store, merged_sessions, portable=tmp_path)
+    with ReaderQueries(merged_store) as q:
+        rows = q.trace(merged, 1)["rows"]
+    assert [(r["edit"], r["line"]) for r in rows] == [
+        ("me2", "merged"),
+        ("me0", None),
+        ("me1", None),
+    ]
+
+    # Multiple OWNER rows for one hunk stay intact and limit counts distinct hunks.
+    with relate.connect(str(merged_store)) as db:
+        db.autocommit = True
+        db.execute(
+            "MATCH (e:Edit {id:'me2'}) "
+            "CREATE (p1:Prompt {id:'p1', seq:1, ts:'2025-01-01T00:00:00Z', text:'first'}), "
+            "(p2:Prompt {id:'p2', seq:2, ts:'2025-01-01T00:00:01Z', text:'second'}), "
+            "(p1)-[:LED_TO]->(e), (p2)-[:LED_TO]->(e)"
+        )
+    with ReaderQueries(merged_store) as q:
+        full = q.trace(merged, 1)
+        one = q.trace(merged, 1, limit=1)
+    assert [(r["edit"], r["line"]) for r in full["rows"]] == [
+        ("me2", "merged"),
+        ("me2", "merged"),
+        ("me0", None),
+        ("me1", None),
+    ]
+    assert one["truncated"] and len(one["rows"]) == 2 and all(r["depth"] == 0 for r in one["rows"])
+
+    # A shared graph stores replaced lines without the builder's folder, and reads them back whole.
+    literal = (tmp_path / "literal.py").resolve()
+    before_line = f'ROOT_DIR = "{tmp_path}"\n'
+    literal_sessions = [
+        Session("l0", "fiction", "/synthetic", edits=[Edit("le0", 1, "2025-01-01T00:00:00Z", "Edit", str(literal), None, "m", "", before_line)]),
+        Session("l1", "fiction", "/synthetic", edits=[Edit("le1", 1, "2025-01-01T00:00:01Z", "Edit", str(literal), None, "m", before_line, 'ROOT_DIR = "fixed"\n')]),
+    ]
+    literal.write_text('ROOT_DIR = "fixed"\n')
+    literal_store = tmp_path / "literal.rl"
+    build(literal_store, literal_sessions, portable=tmp_path)
+    with relate.connect(str(literal_store), read_only=True) as db:
+        edge_text = db.execute("MATCH ()-[r:REPLACED]->() RETURN r.text AS text").data()[0]["text"]
+    assert edge_text and str(tmp_path) not in edge_text
+    with ReaderQueries(literal_store) as q:
+        assert [r["line"] for r in q.trace(literal, 1)["rows"]] == ['ROOT_DIR = "fixed"', before_line.rstrip()]
+
+    # A line that can't be read, replaced lines nobody recorded, or a missing text stop the chain there.
+    def change(added, removed, *replaced):
+        return {"added": added, "removed": removed, "replaced": [dict(zip(("id", "lines", "text"), r)) for r in replaced]}
+
+    root = change(1, 0)
+    for changes, expected in (
+        ({"h2": change(1, 1, ("h1", 1, "mid\n")), "h1": change(1, 1, ("h0", 1, "low\n")), "h0": root}, [None, "mid", "low"]),
+        ({"h2": change(1, 2, ("h1", 1, "mid\n")), "h1": change(1, 1, ("h0", 1, "low\n")), "h0": root}, [None, None, None]),
+        ({"h2": change(1, 1, ("h1", 1, None)), "h1": change(1, 1, ("h0", 1, "low\n")), "h0": root}, [None, None, None]),
+    ):
+        assert list(web.line_versions(["h2", "h1", "h0"], changes, None).values()) == expected

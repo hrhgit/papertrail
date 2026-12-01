@@ -32,6 +32,7 @@ class Hunk:
     basis: str = ""
     was: str = ""
     inferred_from: str | None = None
+    replaced_text: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -183,6 +184,15 @@ class State:
     def hunk(self, kind, ts, added, removed, edit=None, unknown_before=False, removed_rows=()):
         key = f"{self.file.path}#{len(self.file.hunks)}"
         prior = Counter(owner for owner in removed if owner in self.known_owners)
+        by_owner = defaultdict(list)
+        if len(removed_rows) == len(removed):
+            for owner, text in zip(removed, removed_rows):
+                if owner in self.known_owners:
+                    by_owner[owner].append(text)
+        replaced_text = {
+            owner: "" if (rows := by_owner.get(owner)) is None or None in rows else "".join(rows)
+            for owner in prior
+        }
         deleted = not added and removed_rows and None not in removed_rows
         self.file.hunks.append(
             Hunk(
@@ -196,6 +206,7 @@ class State:
                 edit,
                 unknown_before,
                 "".join(removed_rows) if deleted else "",
+                replaced_text=replaced_text,
             )
         )
         if kind == "unknown":
@@ -379,7 +390,10 @@ class State:
                     removed = (
                         owners[a:i] if len(groups) == 1 and not gap and src != "unknown" else []
                     )
-                    owner = self.hunk(src, ts, part, removed, edit if src == "agent" else None)
+                    owner = self.hunk(
+                        src, ts, part, removed, edit if src == "agent" else None,
+                        False, old[a:i] if removed else (),
+                    )
                     if src == "unknown":
                         if disputed.intersection(range(b, j)):
                             reason = "unplaced_output"

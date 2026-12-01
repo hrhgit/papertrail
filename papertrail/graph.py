@@ -252,7 +252,7 @@ def collect_rows(sessions, nodes, edges, stage):
         for h in f.hunks:
             row = {
                 k: v for k, v in vars(h).items()
-                if k not in ("edit", "replaced", "inferred_from", "basis", "was")
+                if k not in ("edit", "replaced", "replaced_text", "inferred_from", "basis", "was")
             }
             if h.kind == "inferred":
                 row.update(basis=h.basis, was=h.was)
@@ -274,7 +274,7 @@ def collect_rows(sessions, nodes, edges, stage):
             elif h.edit:
                 link("Edit", "HAS_HUNK", "Hunk", h.edit, h.id)
             for old, count in h.replaced.items():
-                link("Hunk", "REPLACED", "Hunk", h.id, old, lines=count)
+                link("Hunk", "REPLACED", "Hunk", h.id, old, lines=count, text=h.replaced_text.get(old, ""))
         carried = {origin for _, _, origin in f.ranges} - {h.id for h in f.hunks}
         for origin in carried:
             link("File", "HAS_HISTORY", "Hunk", f.path, origin)

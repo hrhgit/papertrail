@@ -433,6 +433,27 @@ def test_deletion_marks_follow_the_file(tmp_path):
     assert f.status == "exact" and f.gaps == [(1, hunk.id)] and hunk.removed_text == "b\n"
 
 
+def test_replaced_text_splits_by_predecessor_and_clears_unobserved(tmp_path):
+    from papertrail.replay import State
+
+    path = tmp_path / "split.py"
+    texts = ["", "a1\nb1\nc1\n", "a1\nb2\nc1\n", "merged\n"]
+    path.write_text(texts[-1])
+    f = replay(str(path), steps(path, texts))
+    by_edit = {h.edit: h for h in f.hunks}
+    h0, h1, h2 = by_edit["step-1"], by_edit["step-2"], by_edit["step-3"]
+    assert h2.replaced == {h0.id: 2, h1.id: 1}
+    assert h2.replaced_text == {h0.id: "a1\nc1\n", h1.id: "b2\n"}
+
+    state = State(str(path))
+    first = state.hunk("agent", "2025-01-01T00:00:00Z", ["a\n", "b\n"], [])
+    second = state.hunk("agent", "2025-01-01T00:00:01Z", ["c\n"], [])
+    state.hunk("agent", "2025-01-01T00:00:02Z", ["x\n"], [first, first, second], None, False, ["a\n", None, "c\n"])
+    assert state.file.hunks[-1].replaced_text == {first: "", second: "c\n"}
+    state.hunk("agent", "2025-01-01T00:00:03Z", ["y\n"], [first, second])
+    assert state.file.hunks[-1].replaced_text == {first: "", second: ""}
+
+
 def text(*args):
     """The command as a person runs it, without --json."""
     exe = str(Path(sys.executable).with_name("papertrail"))

@@ -2,7 +2,7 @@
 
 Point at a line of code and find the agent that wrote it, the instruction it was following, and the conversation you can resume. Paper Trail builds this history from the Claude Code and Codex CLI transcripts already on your disk. It runs locally with an embedded Relate database. It needs no hook, server, model or API key.
 
-![The reader on relay/config.py line 6. The left column lists the lines several sessions changed, the middle shows the file with one coloured bar per writing session, and the right shows the instruction behind line 6 and the two sessions it replaced.](docs/images/reader.png)
+![The reader on relay/config.py line 6. The left column lists the files with lines that several sessions changed, the middle shows the file with one coloured bar per writing session, and the right lists the three values line 6 has had, newest first, above the conversation that set it to 3.](docs/images/reader.png)
 
 ## The problem
 
@@ -14,7 +14,7 @@ Coding agents now write a large share of everyday code, over many sessions. When
 
 Paper Trail shortens one part of that work: finding out what a person asked for when a line was written, and what it replaced. It does not measure how much time that saves.
 
-Recording this as code is written is being standardized: Cursor's [Agent Trace](https://github.com/cursor/agent-trace) is a draft format for attributing code to agents and conversations, and it covers edits made after an agent adopts it. Paper Trail works backwards from transcripts that already exist, so it also covers code written last month.
+Recording this as code is written is being standardized: Cursor's [Agent Trace](https://agent-trace.dev/) is a draft format for attributing code to agents and conversations, and it covers edits made after an agent adopts it. Paper Trail works backwards from transcripts that already exist, so it also covers code written last month.
 
 ## What it does
 
@@ -26,7 +26,7 @@ Recording this as code is written is being standardized: Cursor's [Agent Trace](
 - **Survival.** For each session, how much of what it wrote is still in the files, and what replaced the rest.
 - **Search across code and conversations.** One search covers current lines, your past instructions and deleted lines.
 - **A guard for agents.** A skill makes Claude Code or Codex look up a line's history before changing it, and say so when a new request contradicts an earlier one.
-- **Proven or likely.** Every line gets an owner. When the logs show the change itself, the owner is proven. When an agent changed a file with a script and the logs don't show what it wrote, Paper Trail names the most likely session and labels the line as inferred. On this repository, written entirely by Claude Code and Codex, 40% of lines are proven and almost all the rest are inferred.
+- **Proven or likely.** Every line gets an owner. When the logs show the change itself, the owner is proven. When an agent changed a file with a script and the logs don't show what it wrote, Paper Trail names the most likely session and labels the line as inferred. On this repository, written entirely by Claude Code and Codex, 42% of lines are proven and almost all the rest are inferred.
 
 ## Try it: why is the retry limit 3?
 
@@ -144,6 +144,6 @@ The graph and parse cache contain private prompts, file paths and code excerpts 
 - **Mode:** single file (`relate-db==1.1.0`, embedded in the Python process).
 - **Why this mode:** one closed `.rl` file is the whole history of a project, so it sits in `.papertrail/` beside the code. The CLI, the reader and the agent skill all open the same file read-only. Ingest builds a private file next to it and swaps it in when complete, which fits Relate's one-writer-per-store rule. A real graph holds private prompts, and one file is easy to keep out of git. In-memory would mean replaying every transcript on each query; a directory store would spread those prompts over many JSON checkpoints.
 - **What the graph models:** sessions, the instructions a person gave in them, the edits that followed, and the hunks of lines each edit wrote. A hunk points at the earlier hunks whose lines it overwrote (`REPLACED`), so following `REPLACED*0..` gives a line's whole history across agents and sessions. `SPAWNED` leads subagent edits back to the parent's instruction, and `NEXT` orders each session's prompts and edits.
-- **Where the data lives:** [`demo/project/.papertrail/graph.rl`](demo/project/.papertrail/graph.rl) is the committed graph of the demo (8 sessions, 23 edits, 25 hunks, 239 relationships). For your own project the graph is `.papertrail/graph.rl` in that project, kept out of git.
+- **Where the data lives:** [`demo/project/.papertrail/graph.rl`](demo/project/.papertrail/graph.rl) is the committed graph of the demo (8 sessions, 23 edits, 25 hunks, 241 relationships). For your own project the graph is `.papertrail/graph.rl` in that project, kept out of git.
 
 [How it works](docs/how-it-works.md) has the full schema, the `trace` query, how to open the store with the `relate` package, what the transcripts can and cannot prove, and the test and audit commands.

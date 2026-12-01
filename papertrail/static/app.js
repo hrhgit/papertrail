@@ -225,9 +225,23 @@ function rememberFolder(path) {
   store("papertrail-recent", [path, ...stored("papertrail-recent", []).filter((p) => p !== path)].slice(0, 8));
 }
 
+const walksGraph = (s) => /\]->|<-\[|\]-\(/.test(s);
+
+function traceHistoryLabel() {
+  if (!state.trace) return null;
+  if (state.trace.gap != null) return "Deletion history";
+  return state.trace.span ? "Function history" : "Line history";
+}
+
 function record(label, statements, params) {
+  const clean = statements.map((s) => s.trim()).filter(Boolean);
+  const ordered = [...clean.filter(walksGraph), ...clean.filter((s) => !walksGraph(s))];
+  const entry = { label, statements: ordered, params };
   state.cypher = state.cypher.filter((c) => c.label !== label);
-  state.cypher.push({ label, statements, params });
+  const hist = label === "Conversation" ? traceHistoryLabel() : null;
+  const idx = hist ? state.cypher.findIndex((c) => c.label === hist) : -1;
+  if (idx >= 0) state.cypher.splice(idx, 0, entry);
+  else state.cypher.push(entry);
   if (!$("cypher").hidden) renderCypher();
 }
 
@@ -2772,6 +2786,7 @@ function renderTraceView() {
     if (pick >= 0) t.pick = pick;
   }
   const gap = t.gap != null;
+  t.chain = !gap && !t.span && t.stops.length > 1;
   const count = gap ? `${t.stops.length} deletions here, newest first` : t.span ? `Lines ${t.span.line}–${t.span.end} · ${plural(t.stops.length, "change")}, newest first` : `${t.stops.length} changes, newest first`;
   // The editor already marks the line, function or deletion, so the head is
   // titled by who changed it: the session picker itself.
@@ -2793,6 +2808,7 @@ function renderTraceView() {
       h("a", { class: "icon-btn bare", href: `vscode://file${encodeURI(t.path)}:${Math.max(1, t.n)}`, title: "Open in VS Code", "aria-label": "Open in VS Code" }, icon("external")),
     ),
     titled ? null : picker,
+    t.chain ? chainList(t) : null,
     gap ? h("p", { class: "gap-origin", id: "gap-origin" }) : null,
     t.truncated ? h("p", { class: "gap-origin" }, `Showing the first ${plural(t.stops.length, "change")}.`) : null,
   );
@@ -2826,6 +2842,13 @@ function stopRuns(stops) {
 // the list every writer, newest first. Arrows step through one writer's changes.
 function historyChips(gap, titled = false) {
   const t = state.trace;
+  if (t.chain) {
+    t.runs = null;
+    t.single = true;
+    const face = h("div", { class: "hpick-face", id: "hpick-face" });
+    const pick = h("div", { class: "hpick single", id: "hpick" }, face);
+    return h("div", { class: titled ? "hpick-row titled" : "hpick-row" }, pick);
+  }
   const runs = stopRuns(t.stops);
   t.runs = runs;
   const label = gap ? "Deletions at this spot, newest first" : "Changes to this line, newest first";
@@ -2866,8 +2889,7 @@ function closeOnOutside(d) {
   document.addEventListener("keydown", close, true);
 }
 
-function runParts(run) {
-  const r = state.trace.stops[run.idx[0]];
+function stopParts(r) {
   const kind = r.kind === "agent" && r.session ? null : KIND[r.kind] || KIND.unknown;
   return {
     kind,
@@ -2875,6 +2897,58 @@ function runParts(run) {
     mark: kind ? h("i", { class: `key ${kind.cls}` }) : h("i", { class: "dot", style: `background:${color(r.session)}` }),
     day: shortWhen(r.ts),
   };
+}
+
+const runParts = (run) => stopParts(state.trace.stops[run.idx[0]]);
+
+// One row per change on a line, newest first, joined by a line down the marks.
+function chainList(t) {
+  return h(
+    "ol",
+    { class: "hchain", id: "hchain", "aria-label": "Changes to this line, newest first" },
+    t.stops.map((r, i) => {
+      const { kind, label, mark } = stopParts(r);
+      const code = typeof r.line === "string" ? r.line.trim() : "";
+      return h(
+        "li",
+        { class: "hchain-item" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: kind ? "hchain-row quiet" : "hchain-row",
+            "data-stop": String(i),
+            "aria-current": i === t.pick ? "true" : null,
+            title: [label, when(r.ts), code].filter(Boolean).join("\n"),
+            onclick: () => showStop(i),
+          },
+          h("span", { class: "hchain-mark", "aria-hidden": "true" }, mark),
+          h("span", { class: "hchain-name" }, label),
+          code ? h("code", { class: "hchain-code" }, code) : null,
+        ),
+      );
+    }),
+  );
+}
+
+function paintChain(t) {
+  const list = $("hchain");
+  if (!list) return;
+  let active = null;
+  for (const el of list.querySelectorAll(".hchain-row")) {
+    if (Number(el.dataset.stop) === t.pick) {
+      el.setAttribute("aria-current", "true");
+      active = el;
+    } else {
+      el.removeAttribute("aria-current");
+    }
+  }
+  if (!active || list.scrollHeight <= list.clientHeight) return;
+  const row = active.closest("li");
+  const top = row.offsetTop;
+  const bottom = top + row.offsetHeight;
+  if (top < list.scrollTop) list.scrollTop = top;
+  else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
 }
 
 function historyRow(run) {
@@ -2902,18 +2976,19 @@ function historyRow(run) {
   );
 }
 
-// The dropdown's button and arrows follow the change on screen.
+// The head title, chain and dropdown arrows follow the change on screen.
 function paintPick() {
   const t = state.trace;
   const face = $("hpick-face");
-  if (!t?.runs || !face) return;
-  const run = t.runs.find((r) => r.idx.includes(t.pick));
-  if (!run) return;
-  const { kind, label, mark } = runParts(run);
-  const r = t.stops[t.pick];
+  const r = t?.stops[t.pick];
+  if (!r || !face) return;
+  const { kind, label, mark } = stopParts(r);
   face.title = [kind ? kind.tip : label, when(r.ts)].filter(Boolean).join("\n");
   // replaceChildren would print a null as text, so the arrow is left out, not nulled.
   face.replaceChildren(mark, h("span", { class: "hchip-name" }, label), ...(t.single ? [] : [h("span", { class: "hpick-chev", "aria-hidden": "true" })]));
+  if (t.chain) return paintChain(t);
+  const run = t.runs?.find((x) => x.idx.includes(t.pick));
+  if (!run) return;
   document.querySelectorAll(".hrow").forEach((el) => el.setAttribute("aria-selected", String(el.dataset.stops.split(" ").includes(String(t.pick)))));
   const n = run.idx.length;
   const at = run.idx.indexOf(t.pick);
